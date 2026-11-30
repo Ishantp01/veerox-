@@ -26,6 +26,7 @@ from apps.api.deps import (
 from apps.api.routers.admin import (
     _E164_PATTERN,
     _csv_streaming_response,
+    add_sample_instructions_sheet,
     _iter_csv_rows,
     _iter_xlsx_rows,
 )
@@ -51,8 +52,8 @@ router = APIRouter(
 )
 
 _CONTACT_SAMPLE_ROWS = [
-    {"name": "Asha Verma", "phone": "+919876543210", "email": "asha@example.com", "company": "Acme Inc."},
-    {"name": "Rohit Singh", "phone": "+919812345678", "email": "", "company": ""},
+    {"name": "Asha Verma", "phone": "9876543210", "email": "asha@example.com", "company": "Acme Inc."},
+    {"name": "Rohit Singh", "phone": "9876543211", "email": "", "company": ""},
 ]
 
 
@@ -201,6 +202,7 @@ async def sample_contacts_xlsx() -> StreamingResponse:
         sheet.append([row["name"], row["phone"], row["email"], row["company"]])
     for cell in sheet["B"][1:]:
         cell.number_format = "@"
+    add_sample_instructions_sheet(workbook)
 
     buf = io.BytesIO()
     workbook.save(buf)

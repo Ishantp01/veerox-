@@ -1022,11 +1022,30 @@ async def list_leads(
     return [_lead_out_with_claimant(lead, claimant_names) for lead in leads]
 
 
+# Phones are written WITHOUT a country code on purpose: the org's default country code
+# (Org.default_country_code) is added on import — see core/phone.py::normalize_phone.
+# Obvious placeholder numbers, so a sample file left unedited never messages a real person.
 _SAMPLE_IMPORT_ROWS = [
-    {"name": "Asha Verma", "phone": "+919876543210", "call": "yes", "whatsapp": "no", "status": "new"},
-    {"name": "Rohit Singh", "phone": "+919812345678", "call": "no", "whatsapp": "yes", "status": "contacted"},
-    {"name": "Priya Nair", "phone": "+919845098450", "call": "yes", "whatsapp": "yes", "status": "qualified"},
+    {"name": "Asha Verma", "phone": "9876543210", "call": "yes", "whatsapp": "no", "status": "new"},
+    {"name": "Rohit Singh", "phone": "9876543211", "call": "no", "whatsapp": "yes", "status": "contacted"},
+    {"name": "Priya Nair", "phone": "9876543212", "call": "yes", "whatsapp": "yes", "status": "qualified"},
 ]
+
+SAMPLE_PHONE_NOTE = (
+    "phone: type only the number, e.g. 9876543210 - the country code of your organization is added "
+    "automatically. To contact someone in another country, start with + and their code, e.g. +14155550123. "
+    "Do not add spaces or dashes. Delete these sample rows before uploading."
+)
+
+
+def add_sample_instructions_sheet(workbook: "openpyxl.Workbook") -> None:
+    """Second sheet explaining the phone format. The importers only read the first
+    (active) sheet, so this never becomes data."""
+    sheet = workbook.create_sheet("Instructions")
+    sheet.append(["How to fill this file"])
+    sheet.append([SAMPLE_PHONE_NOTE])
+    sheet.column_dimensions["A"].width = 110
+    workbook.active = 0
 
 
 def _sample_columns(channel: str | None, extra: list[str] | None = None) -> list[str]:
@@ -1093,6 +1112,7 @@ async def sample_leads_xlsx(x_admin_token: str | None = Header(None)) -> Streami
         sheet.append([row["name"], row["phone"], row["call"], row["whatsapp"], row["status"]])
     for cell in sheet["B"][1:]:
         cell.number_format = "@"
+    add_sample_instructions_sheet(workbook)
 
     buf = io.BytesIO()
     workbook.save(buf)
@@ -2486,6 +2506,7 @@ async def sample_campaign_xlsx(
         sheet.append(_sample_row_values(row, channel))
     for cell in sheet["B"][1:]:
         cell.number_format = "@"
+    add_sample_instructions_sheet(workbook)
 
     buf = io.BytesIO()
     workbook.save(buf)
