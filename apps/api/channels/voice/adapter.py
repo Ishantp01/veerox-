@@ -1630,7 +1630,12 @@ def _live_delta_is_current(state: CallState, item_id: str | None, log: Any) -> b
         log.info("voice_live_item_rebound")
         state.latency.event("live_item_rebound")
         return True
-    log.info("voice_stale_live_delta_dropped")
+    log.info(
+        "voice_stale_live_delta_dropped",
+        owner_turn=owner, live_turn=state.live_turn, turn_age_ms=round(turn_age * 1000),
+        recent_commit=recent_commit, ambiguous_tail=ambiguous_tail, caller_speaking=state.caller_speaking,
+        has_text=bool(state.utterance_text.strip()), since_commit_ms=round((now - state.t_committed) * 1000) if state.t_committed else None,
+    )
     state.latency.event("stale_live_delta_dropped")
     return False
 
@@ -2707,7 +2712,10 @@ async def _finish_elevenlabs_turn(
     try:
         await session.finish()
         if state.eleven_forward_task is not None and state.eleven_session is session:
-            await state.eleven_forward_task
+            # wait(), not a bare await: a cut cancels the forwarder (_close_eleven_session), and awaiting a cancelled
+            # task raises CancelledError into THIS coroutine, which runs inside the OpenAI event reader, killing it and
+            # forcing a ~5 s reconnect mid-call. wait() still raises if this coroutine itself is cancelled.
+            await asyncio.wait({state.eleven_forward_task})
         if (
             settings.voice_tts_recovery
             and state.generation == generation

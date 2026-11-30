@@ -32,7 +32,7 @@ from uuid import UUID
 
 import structlog
 
-from apps.api.channels.voice import elevenlabs_client
+from apps.api.channels.voice import elevenlabs_client, sarvam_client
 from apps.api.channels.voice.voice_profile import ResolvedVoice, platform_model_id, platform_voice_id
 from apps.api.config import settings
 
@@ -161,6 +161,10 @@ class CachedGreeting:
 
 Synth = Callable[..., Awaitable[list[str]]]
 
+
+def _use_sarvam() -> bool:
+    return settings.voice_tts_engine == "sarvam" and sarvam_client.is_configured()
+
 _SYNTH_TIMEOUT_SECONDS = 8.0
 
 
@@ -168,11 +172,14 @@ async def synthesize_greeting(text: str, voice: ResolvedVoice | None = None) -> 
     """One ElevenLabs streaming-TTS turn for ``text``; [] on any failure.
     ``voice`` is the org's resolved profile (None = platform voice)."""
     try:
-        session_cm = (
-            elevenlabs_client.ElevenLabsTTSSession(profile=voice)
-            if voice is not None
-            else elevenlabs_client.ElevenLabsTTSSession()
-        )
+        if _use_sarvam():
+            session_cm = sarvam_client.SarvamTTSSession(filler=False)  # a greeting never gets a "hmm," in front
+        else:
+            session_cm = (
+                elevenlabs_client.ElevenLabsTTSSession(profile=voice)
+                if voice is not None
+                else elevenlabs_client.ElevenLabsTTSSession()
+            )
         async with session_cm as session:
             await session.send_text(text)
             await session.finish()
@@ -194,7 +201,12 @@ _DERIVE_SYSTEM = (
     "(at most two sentences, under 200 characters) in the script's own language, using the agent name and company "
     "the script gives. {disclosure}Do not ask a question about language."
 )
-_DISCLOSURE_NOTE = "The opening must make clear the agent is an AI assistant (add it briefly if the script's line lacks it). "
+_DISCLOSURE_NOTE = (
+    "The opening MUST be a complete first utterance: a greeting, the agent's name and company, and an explicit "
+    "statement that the agent is an AI assistant (e.g. 'main Work Assign ka AI assistant hoon'), in the script's "
+    "own language and script. If the script's opening is long, shorten it to that (under 200 characters); never "
+    "return only a name. "
+)
 
 _derived: OrderedDict[str, str | None] = OrderedDict()
 _DERIVED_MAX = 64
@@ -233,9 +245,12 @@ async def derive_script_greeting(script_text: str, brand: str, ai_disclosure: bo
             ),
             timeout=_DERIVE_TIMEOUT_SECONDS,
         )
-        text = validate_greeting((result.content or "").strip().strip("\"'"), require_disclosure=ai_disclosure)
-    except Exception:  # noqa: BLE001 - a derive failure must never affect a call
-        logger.warning("voice_script_greeting_derive_failed", exc_info=True)
+        candidate = (result.content or "").strip().strip("\"'")
+        text = validate_greeting(candidate, require_disclosure=ai_disclosure)
+    except Exception as exc:  # noqa: BLE001 - a derive failure must never affect a call
+        logger.warning(
+            "voice_script_greeting_derive_failed", exc_info=True, error=str(exc), candidate=locals().get("candidate")
+        )
         return None  # not memoised: the next warm-up retries
     if text is None:
         return None
@@ -260,7 +275,12 @@ class GreetingAudioCache:
         # profile fingerprint (voice, model, voice settings, speech
         # normalization, pronunciations) is part of it, so changing speed or a
         # respelling also invalidates the cached audio.
-        if voice is None:
+        if _use_sarvam():
+            raw = (
+                f"{org_id}|sarvam:{settings.sarvam_speaker}|{settings.sarvam_model}|{settings.sarvam_pace}"
+                f"|{settings.sarvam_language_code}|{int(settings.sarvam_human_pauses)}|{text}"
+            )
+        elif voice is None:
             raw = f"{org_id}|{platform_voice_id()}|{platform_model_id()}|{text}"
         else:
             raw = f"{org_id}|profile:{voice.audio_fingerprint()}|{text}"
@@ -280,7 +300,7 @@ class GreetingAudioCache:
     ) -> None:
         """Start filling the entry for ``text`` unless it exists or is already
         being filled. Never raises, never blocks."""
-        if not (settings.voice_greeting_audio_cache and elevenlabs_client.is_configured()):
+        if not (settings.voice_greeting_audio_cache and (_use_sarvam() or elevenlabs_client.is_configured())):
             return
         key = self.key(org_id, text, voice)
         if key in self._entries or key in self._inflight:

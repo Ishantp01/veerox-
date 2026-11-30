@@ -28,6 +28,7 @@ import httpx
 import structlog
 import websockets
 
+from apps.api.channels.voice import human_pauses
 from apps.api.config import settings
 
 logger = structlog.get_logger(__name__)
@@ -37,6 +38,8 @@ _BOUNDARY_RE = re.compile(r"(?<=[.?!।…])\s+|\n+")
 _BOUNDARY_END_RE = re.compile(r"[.?!।…]\s*$")
 _COMMA_RE = re.compile(r"(?<=,)\s+")
 _MIN_CLAUSE = 28  # a comma only ends a clause once this many characters are waiting
+_FIRST_MIN_CLAUSE = 14  # the turn's first clause may end at a comma this early
+_FIRST_MAX_WAIT = 38  # ...or at a word break once this much text is waiting with no punctuation
 _PLAYBACK_CHUNK = 1600  # bytes of mu-law (200 ms) per audio message sent to the phone
 _REQUEST_TIMEOUT = 8.0
 
@@ -45,11 +48,36 @@ def is_configured() -> bool:
     return bool(settings.sarvam_api_key)
 
 
+def _cut_clause(buf: str, first: bool) -> tuple[str | None, str]:
+    """Cut one complete clause off the front of ``buf``: (clause, rest), or (None, buf) when none is ready yet.
+    The turn's first clause is cut earlier because it sets the time to first sound."""
+    m = _BOUNDARY_RE.search(buf)
+    if m is None:
+        c = _COMMA_RE.search(buf)
+        if c is not None and c.start() >= (_FIRST_MIN_CLAUSE if first else _MIN_CLAUSE):
+            m = c
+        elif first and len(buf) >= _FIRST_MAX_WAIT:
+            sp = buf.rfind(" ", _FIRST_MIN_CLAUSE, _FIRST_MAX_WAIT + 1)
+            if sp == -1:
+                return None, buf
+            m = re.compile(r"\s+").match(buf, sp)
+            assert m is not None
+        else:
+            return None, buf
+    return buf[: m.start()] + buf[m.start() : m.end()].strip(), buf[m.end():]
+
+
+def _speakable(text: str) -> bool:
+    """Sarvam rejects (and then closes the socket on) text with no letters or digits in it."""
+    return re.search(r"\w", text) is not None
+
+
 class SarvamTTSSession:
     """One assistant turn: push text in, read ordered mu-law chunks out. Not reusable across turns."""
 
-    def __init__(self) -> None:
+    def __init__(self, filler: bool = True) -> None:
         self._client: httpx.AsyncClient | None = None
+        self._clauses_out = 0
         self._buf = ""
         self._jobs: asyncio.Queue[asyncio.Task[bytes] | None] = asyncio.Queue()
         self._finished = False
@@ -61,6 +89,7 @@ class SarvamTTSSession:
         self.chars_sent = 0
         self.on_close: Callable[[int], None] | None = None
         self._closed_reported = False
+        self._filler_done = not filler
 
     async def __aenter__(self) -> "SarvamTTSSession":
         self._client = httpx.AsyncClient(timeout=_REQUEST_TIMEOUT)
@@ -109,20 +138,23 @@ class SarvamTTSSession:
         text = text.strip()
         if not text:
             return
+        if settings.sarvam_human_pauses:
+            text = human_pauses.humanize_clause(text)
+        if settings.sarvam_fillers and not self._filler_done:
+            self._filler_done = True
+            text = human_pauses.maybe_filler(text)
         self.chars_sent += len(text)
         self._jobs.put_nowait(asyncio.create_task(self._synthesize(text)))
 
     def _take_ready_clauses(self) -> None:
         """Cut complete clauses off the front of the buffer and start synthesizing them."""
         while True:
-            m = _BOUNDARY_RE.search(self._buf)
-            if m is None:
-                c = _COMMA_RE.search(self._buf)
-                if c is None or c.start() < _MIN_CLAUSE:
-                    return
-                m = c
-            self._enqueue(self._buf[: m.start()] + self._buf[m.start() : m.end()].strip())
-            self._buf = self._buf[m.end():]
+            clause, rest = _cut_clause(self._buf, self._clauses_out == 0)
+            if clause is None:
+                return
+            self._buf = rest
+            self._clauses_out += 1
+            self._enqueue(clause)
 
     async def send_text(self, text: str) -> None:
         if not text or self._finished:
@@ -170,7 +202,7 @@ class SarvamWSTTSSession:
     session ``failed``; the adapter then replays the turn on ElevenLabs (TTS recovery).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, filler: bool = True) -> None:
         self._ws: Any = None
         self._finished = False
         self._pending_flush = False
@@ -184,6 +216,10 @@ class SarvamWSTTSSession:
         self._closed_reported = False
         self.first_audio_ms: int | None = None
         self._opened = 0.0
+        self._flushes_pending = 0  # every flush is answered by exactly one "final" event
+        self._buf = ""
+        self._clauses_out = 0
+        self._filler_done = not filler
 
     async def __aenter__(self) -> "SarvamWSTTSSession":
         started = time.monotonic()
@@ -248,25 +284,56 @@ class SarvamWSTTSSession:
         except Exception as exc:  # noqa: BLE001
             self._fail(f"sarvam_ws_send:{type(exc).__name__}")
 
-    async def send_text(self, text: str) -> None:
-        if not text or self._finished:
+    def _prepare(self, clause: str) -> str | None:
+        clause = clause.strip()
+        if not _speakable(clause):
+            return None
+        if settings.sarvam_human_pauses:
+            clause = human_pauses.humanize_clause(clause)
+        if settings.sarvam_fillers and not self._filler_done:
+            self._filler_done = True
+            clause = human_pauses.maybe_filler(clause)
+        return clause
+
+    async def _send_clause(self, clause: str) -> None:
+        text = self._prepare(clause)
+        if text is None:
             return
         self.chars_sent += len(text)
+        self._flushes_pending += 1
         await self._send({"type": "text", "data": {"text": text}})
-        # A sentence end flushes at once so audio starts without waiting for the character threshold.
-        if _BOUNDARY_END_RE.search(text):
-            await self._send({"type": "flush"})
+        await self._send({"type": "flush"})
+
+    async def send_text(self, text: str) -> None:
+        # Clauses are cut here, not by Sarvam: a flush that lands on a buffer with nothing speakable makes Sarvam
+        # answer 400 and close the socket, so only whole speakable clauses are ever sent.
+        if not text or self._finished:
+            return
+        self._buf += text
+        while True:
+            clause, rest = _cut_clause(self._buf, self._clauses_out == 0)
+            if clause is None:
+                return
+            self._buf = rest
+            self._clauses_out += 1
+            await self._send_clause(clause)
 
     async def finish(self) -> None:
         if self._finished:
             return
         self._finished = True
-        await self._send({"type": "flush"})
+        tail, self._buf = self._buf, ""
+        await self._send_clause(tail)
+        if self._flushes_pending == 0:  # nothing speakable was sent: there is no audio to wait for
+            self.final_seen = not self.failed
 
     async def audio_chunks(self) -> AsyncIterator[str]:
         if self._ws is None or self.failed:
             return
         while True:
+            if self._finished and self._flushes_pending <= 0:
+                self.final_seen = not self.failed
+                return
             try:
                 raw = await asyncio.wait_for(self._ws.recv(), _WS_IDLE_TIMEOUT)
             except asyncio.TimeoutError:
@@ -290,8 +357,17 @@ class SarvamWSTTSSession:
                     self.audio_chunks_received += 1
                     yield base64.b64encode(audio[i : i + _PLAYBACK_CHUNK]).decode()
             elif kind == "event" and data.get("event_type") == "final":
-                self.final_seen = True
-                return
+                self._flushes_pending -= 1
+                if self._finished and self._flushes_pending <= 0:
+                    self.final_seen = True
+                    return
+            elif kind == "error" and "at least one character" in str(data.get("message", "")):
+                # A flush landed on a buffer with no speakable text (just punctuation): nothing to say, not a failure.
+                self._flushes_pending -= 1
+                if self._finished and self._flushes_pending <= 0:
+                    self.final_seen = True
+                    return
             elif kind == "error":
+                logger.warning("sarvam_ws_error_detail", detail=json.dumps(msg, ensure_ascii=False)[:300], chars=self.chars_sent)
                 self._fail("sarvam_ws_error")
                 return

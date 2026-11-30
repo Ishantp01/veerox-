@@ -101,6 +101,9 @@ PROCESS_LOCAL = {
         "_pending_precall_orgs",   # which org it was prepared for (checked on claim)
         "greeting_cache",          # greeting audio; a miss just means synthesizing again
         "_inbound_calls",          # VOICE_LISTEN_FIRST_INBOUND marks; a miss just means the agent greets first
+        "_ORG_CACHE",              # VOICE_ORG_CACHE_SECONDS: org row at call start; refreshed in the background, a miss reads the DB
+        "_ORG_REFRESHING",         # org ids with a background refresh running (stops duplicate refreshes)
+        "_SCRIPT_TEXT_CACHE",      # default script text, only used to pick the greeting; a miss reads the DB
     },
     # greeting_cache: audio, a miss re-synthesizes. _derived: greeting text derived from a script, a miss re-derives it.
     "apps.api.channels.voice.greeting": {"greeting_cache", "_derived"},

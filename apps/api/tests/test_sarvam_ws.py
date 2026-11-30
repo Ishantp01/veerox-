@@ -46,19 +46,35 @@ async def _session(ws: FakeWS) -> sarvam_client.SarvamWSTTSSession:
     return s
 
 
-async def test_text_is_sent_at_once_and_sentence_end_flushes() -> None:
+async def test_whole_clauses_are_sent_each_with_a_flush(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sarvam_client.settings, "sarvam_fillers", False)
     ws = FakeWS([])
     s = await _session(ws)
-    await s.send_text("Namaste ji")
-    assert [m["type"] for m in ws.sent] == ["text"]
-    await s.send_text(", kaise hain?")
-    assert [m["type"] for m in ws.sent] == ["text", "text", "flush"]
-    assert s.chars_sent == len("Namaste ji") + len(", kaise hain?")
+    await s.send_text("Namaste ji, kaise")
+    assert ws.sent == []  # no clause boundary yet: nothing goes out
+    await s.send_text(" hain? Main theek hoon.")
+    assert [m["type"] for m in ws.sent] == ["text", "flush"]  # "hain?" ends a clause; the tail waits for more text
+    assert ws.sent[0]["data"]["text"].startswith("Namaste ji")
+    await s.finish()
+    assert [m["type"] for m in ws.sent] == ["text", "flush", "text", "flush"]
 
 
-async def test_audio_is_chunked_and_final_marks_the_turn_complete() -> None:
+async def test_punctuation_only_text_is_never_sent(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sarvam_client.settings, "sarvam_fillers", False)
+    ws = FakeWS([])
+    s = await _session(ws)
+    await s.send_text("... ! ")
+    await s.finish()
+    assert ws.sent == []
+    assert s.final_seen and not s.failed  # nothing speakable: the turn is complete without waiting for audio
+
+
+async def test_audio_is_chunked_and_final_marks_the_turn_complete(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sarvam_client.settings, "sarvam_fillers", False)
     ws = FakeWS([_audio(3200), _audio(100), FINAL])
     s = await _session(ws)
+    await s.send_text("Haan ji, bataiye.")
+    await s.finish()
     chunks = [c async for c in s.audio_chunks()]
     assert [len(base64.b64decode(c)) for c in chunks] == [1600, 1600, 100]
     assert s.final_seen and not s.failed

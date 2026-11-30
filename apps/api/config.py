@@ -416,6 +416,9 @@ class Settings(BaseSettings):
     # True: a failed Sarvam turn is replayed on ElevenLabs. False: Sarvam only, so its failures stay visible (testing).
     sarvam_fallback_to_elevenlabs: bool = True
     sarvam_streaming_ws: bool = False  # SARVAM_STREAMING_WS: stream text over Sarvam's WebSocket instead of REST clauses
+    voice_org_cache_seconds: int = 0  # VOICE_ORG_CACHE_SECONDS: serve the org row from memory at call start (0 = off)
+    sarvam_human_pauses: bool = False  # SARVAM_HUMAN_PAUSES: breaths/commas in text sent to Sarvam (human_pauses.py)
+    sarvam_fillers: bool = False  # SARVAM_FILLERS: occasional leading "hmm," / "acha," on a turn's first clause
     sarvam_api_key: str | None = None
     sarvam_model: str = "bulbul:v4-flash"
     sarvam_speaker: str = "aparna_hi_customer"

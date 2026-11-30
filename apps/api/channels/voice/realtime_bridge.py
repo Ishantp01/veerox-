@@ -328,6 +328,7 @@ async def warm_all_org_greetings(max_orgs: int = 50) -> int:
         async with AsyncSessionLocal() as db:
             org_ids = list((await db.execute(select(Org.id).limit(max_orgs))).scalars().all())
         for org_id in org_ids:
+            await _fetch_org_from_db(org_id)  # primes the org cache so the first call skips the database wait
             await _warm_greeting_cache(org_id, None)
             warmed += 1
     except Exception:  # noqa: BLE001 - a warm-up must never affect startup
@@ -397,10 +398,39 @@ _NOT_GIVEN: Any = object()
 
 async def _fetch_org(org_id: UUID) -> Org | None:
     """The organisation row, read once per call start and shared by the greeting, the voice profile and the call context
-    (they used to read it three times, on three database connections). A lookup failure is None, never a failed call."""
+    (they used to read it three times, on three database connections). A lookup failure is None, never a failed call.
+
+    VOICE_ORG_CACHE_SECONDS > 0: the row is served from memory (and refreshed in the background once it is older than
+    that), so a far-away or cold database no longer sits between the caller's "hello" and the greeting. A dashboard edit
+    reaches the next call after the refresh."""
+    ttl = settings.voice_org_cache_seconds
+    hit = _ORG_CACHE.get(org_id)
+    if ttl > 0 and hit is not None:
+        if time.monotonic() - hit[0] > ttl and org_id not in _ORG_REFRESHING:
+            _ORG_REFRESHING.add(org_id)
+
+            async def _refresh() -> None:
+                try:
+                    await _fetch_org_from_db(org_id)
+                finally:
+                    _ORG_REFRESHING.discard(org_id)
+
+            asyncio.create_task(_refresh())
+        return hit[1]
+    return await _fetch_org_from_db(org_id)
+
+
+_ORG_CACHE: dict[UUID, tuple[float, Org]] = {}
+_ORG_REFRESHING: set[UUID] = set()
+
+
+async def _fetch_org_from_db(org_id: UUID) -> Org | None:
     try:
         async with AsyncSessionLocal() as db:
-            return await db.get(Org, org_id)
+            org = await db.get(Org, org_id)
+        if org is not None and settings.voice_org_cache_seconds > 0:
+            _ORG_CACHE[org_id] = (time.monotonic(), org)
+        return org
     except Exception:  # noqa: BLE001
         logger.warning("voice_org_lookup_failed", org_id=str(org_id), exc_info=True)
         return None
@@ -408,7 +438,23 @@ async def _fetch_org(org_id: UUID) -> Org | None:
 
 async def _resolve_voice_script_text(campaign_target_id: UUID | None, org_id: UUID) -> str | None:
     """The script text this call runs on, in the same order as ``_system_instructions`` (campaign-pinned, else the
-    org's default voice script); None when it runs on the platform's built-in prompt."""
+    org's default voice script); None when it runs on the platform's built-in prompt. The org default is served from
+    memory for VOICE_ORG_CACHE_SECONDS (it only picks the greeting, and every edit re-derives on the next refresh)."""
+    ttl = settings.voice_org_cache_seconds
+    if ttl > 0 and campaign_target_id is None:
+        hit = _SCRIPT_TEXT_CACHE.get(org_id)
+        if hit is not None and time.monotonic() - hit[0] <= max(ttl, 600):
+            return hit[1]
+        text = await _resolve_voice_script_text_db(None, org_id)
+        _SCRIPT_TEXT_CACHE[org_id] = (time.monotonic(), text)
+        return text
+    return await _resolve_voice_script_text_db(campaign_target_id, org_id)
+
+
+_SCRIPT_TEXT_CACHE: dict[UUID, tuple[float, str | None]] = {}
+
+
+async def _resolve_voice_script_text_db(campaign_target_id: UUID | None, org_id: UUID) -> str | None:
     async with AsyncSessionLocal() as db:
         if campaign_target_id is not None:
             target = await db.get(CampaignTarget, campaign_target_id)
@@ -1328,6 +1374,16 @@ async def _authorized_voice_stream(ws: WebSocket) -> None:
                             break
                         state.reconnecting = True
                         dropped_at = time.monotonic()  # the Realtime session just went away
+                        _why = (
+                            "cancelled" if oai_task.cancelled()
+                            else type(oai_task.exception()).__name__ if oai_task.exception() is not None
+                            else "returned"
+                        )
+                        log.warning(
+                            "openai_pump_ended", why=_why, error=str(oai_task.exception())[:200] if (not oai_task.cancelled() and oai_task.exception()) else None,
+                            close_code=getattr(oai, "close_code", None), close_reason=str(getattr(oai, "close_reason", None))[:200],
+                            call_duration_s=round(time.monotonic() - call_started, 1),
+                        )
                         if settings.voice_reconnect_recovery and time.monotonic() - last_connected > 30.0:
                             # The last session stayed healthy for a while: this is a fresh incident, not
                             # the same outage, so it gets its own retry allowance and time budget.
