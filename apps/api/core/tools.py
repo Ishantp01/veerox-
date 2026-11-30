@@ -32,7 +32,7 @@ from apps.api.channels.voice.org_numbers import get_default_whatsapp_number_id, 
 from apps.api.channels.whatsapp import client as wa_client
 from apps.api.core.whatsapp_trigger import send_whatsapp_details
 from apps.api.config import settings
-from apps.api.core.phone import normalize_phone
+from apps.api.core.phone import normalize_phone, phone_problem
 from apps.api.core.org_credentials import (
     resolve_meta_credentials,
     resolve_plivo_credentials,
@@ -1772,6 +1772,10 @@ async def send_whatsapp_message(
         return {"status": "error", "reason": "plan_limit_reached"}
 
     normalized = normalize_phone(target_phone, org.default_country_code if org else None)
+    if phone:  # a number the caller dictated: reject a mis-heard one so the agent asks again instead of texting a stranger
+        bad = phone_problem(normalized, org.default_country_code if org else None)
+        if bad:
+            return bad
     phone_number_id = await get_default_whatsapp_number_id(db, org_id)
 
     # An appointment confirmation goes straight out as the approved template:
@@ -1937,6 +1941,10 @@ async def send_whatsapp_file(
         return {"status": "error", "reason": "whatsapp_not_configured"}
 
     normalized = normalize_phone(target_phone, org.default_country_code if org else None)
+    if phone:  # a number the caller dictated: reject a mis-heard one so the agent asks again instead of texting a stranger
+        bad = phone_problem(normalized, org.default_country_code if org else None)
+        if bad:
+            return bad
     phone_number_id = await get_default_whatsapp_number_id(db, org_id)
 
     if not await _session_open_for(db, org_id, normalized, caller, channel):
@@ -2075,6 +2083,10 @@ async def send_whatsapp_template(
         return {"status": "error", "reason": "plan_limit_reached"}
 
     normalized = normalize_phone(target_phone, org.default_country_code if org else None)
+    if phone:  # a number the caller dictated: reject a mis-heard one so the agent asks again instead of texting a stranger
+        bad = phone_problem(normalized, org.default_country_code if org else None)
+        if bad:
+            return bad
     phone_number_id = await get_default_whatsapp_number_id(db, org_id)
 
     # A media header (IMAGE/VIDEO/DOCUMENT) has no {{1}} — the header IS the
@@ -2208,6 +2220,10 @@ async def initiate_ai_call(
 
     org = await db.get(Org, org_id)
     normalized = normalize_phone(target_phone, org.default_country_code if org else None)
+    if phone:  # a number the caller dictated: reject a mis-heard one so the agent asks again instead of texting a stranger
+        bad = phone_problem(normalized, org.default_country_code if org else None)
+        if bad:
+            return bad
 
     if (
         channel == "voice"

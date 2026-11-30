@@ -210,6 +210,17 @@ class Settings(BaseSettings):
     # room to pause 1-2s mid-thought without being cut off; lower = faster replies but more
     # cut-offs (500 cut people off mid-sentence in test calls).
     voice_vad_silence_ms: int = 1100
+    # VOICE_NUMBER_CAPTURE_SILENCE_MS: while the agent has just asked for a phone number, wait this long (instead of
+    # VOICE_VAD_SILENCE_MS) before deciding the caller has finished, so digits dictated with pauses are not cut into
+    # fragments. Back to normal after the next reply. 0 = off.
+    voice_number_capture_silence_ms: int = 2600
+    # VOICE_STT_MODEL: the caller-speech transcriber the agent reads. whisper-1 is weak on 8 kHz phone audio, Hinglish
+    # and digits; gpt-4o-transcribe is much better. Set VOICE_STT_MODEL=whisper-1 to go back. VOICE_STT_PROMPT biases it.
+    voice_stt_model: str = "gpt-4o-transcribe"
+    voice_stt_prompt: str = (
+        "Phone call in Hindi and English mixed (Hinglish). The caller may say a 10-digit Indian mobile number, "
+        "digit by digit; write every number as digits. Names, emails and WhatsApp are common."
+    )
     # Native barge-in: the moment the caller starts speaking over the agent (after the greeting guard), stop the
     # agent (response.cancel + clear the provider's playback buffer) instead of running the live-transcript / early-cut
     # judgement. Short acknowledgements are still dropped as backchannel once their transcript arrives, so they

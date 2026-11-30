@@ -307,6 +307,21 @@ def asked_slots(agent_text: str) -> list[str]:
     return [slot for slot, cues in _ASK_CUES.items() if any(cue in low for cue in cues)]
 
 
+_NUMBER_ASK_CUES = ("number", "nambar", "nanbar", "mobile", "phone", "contact", "नंबर", "नम्बर", "मोबाइल", "फोन")
+
+
+def asks_for_phone(agent_text: str) -> bool:
+    """The agent's reply ends by asking the caller to say a phone number (not just mentioning WhatsApp)."""
+    sentences = [s for s in re.split(r"(?<=[?।.!])\s+", agent_text or "") if s.strip()]
+    if not sentences:
+        return False
+    last = " ".join(sentences[-2:]).lower()
+    if not any(cue in last for cue in _NUMBER_ASK_CUES):
+        return False
+    # Reading a number back ("9 8 7 6 ... sahi hai?") is a confirmation, not a request for one.
+    return len(re.findall(r"\d", last)) < 6
+
+
 def opener_of(text: str) -> tuple[str, str]:
     """(first word, first two words) of a reply, lower-cased and stripped of punctuation."""
     words = [w for w in (t.strip(" \t\n.,!?;:।\"'“”‘’()-…").lower() for t in text.split()) if w]

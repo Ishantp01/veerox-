@@ -62,3 +62,30 @@ def normalize_phone(raw: str | None, country_code: str | None = None) -> str:
     if digits.startswith(code_digits) and len(digits) >= len(code_digits) + 10:
         return f"+{digits}"
     return f"+{code_digits}{national}"
+
+
+def phone_problem(normalized: str, country_code: str | None = None) -> dict | None:
+    """A tool-result error when a dictated number is clearly wrong (a mis-heard digit string), else None.
+
+    Under the org's own country code a national number must have the country's usual length: exactly 10 digits for
+    +91 (and +1). Any other number only has to be a plausible E.164 length. The error tells the agent how many digits
+    it got so it can ask for just the missing part."""
+    digits = re.sub(r"\D", "", normalized or "")
+    code = normalize_country_code(country_code)[1:]
+    ok = 8 <= len(digits) <= 15
+    national = None
+    if ok and code in ("91", "1") and digits.startswith(code):
+        national = digits[len(code):]
+        ok = len(national) == 10 and (code != "91" or national[0] in "6789")
+    if ok:
+        return None
+    count = len(national) if national is not None else len(digits)
+    return {
+        "status": "error",
+        "reason": "invalid_phone_number",
+        "digits_heard": count,
+        "note": (
+            f"That number has {count} digits, which is not a valid number. Do NOT send. Tell the caller you only got "
+            "part of it and ask them to say the whole number again slowly, a few digits at a time, then read it back."
+        ),
+    }

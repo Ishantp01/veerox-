@@ -258,6 +258,7 @@ class CallState:
     disclosure_owed: bool = False  # the opening greeting was cut short: the next reply must say it is an AI
     vad: Any = field(default=None, repr=False)  # local_vad.LocalVAD when VOICE_LOCAL_VAD is on
     oai_ws: Any = field(default=None, repr=False)
+    number_capture: bool = False  # the longer VAD silence for dictated phone numbers is in force
     openai_api_key: str | None = field(default=None, repr=False)
     # Text streamed for the caller's current utterance (reset on speech_started).
     utterance_text: str = ""
@@ -1127,9 +1128,56 @@ def _note_caller_turn(state: CallState, text: str) -> None:
         logger.warning("voice_memory_update_failed", exc_info=True)
 
 
+def _turn_detection_with_silence(silence_ms: int) -> dict[str, Any]:
+    """The full turn_detection block of realtime_bridge._session_update_event with only the silence window changed."""
+    return {
+        "type": "server_vad",
+        "threshold": 0.5,
+        "prefix_padding_ms": 300,
+        "silence_duration_ms": silence_ms,
+        "interrupt_response": False,
+        "create_response": False,
+    }
+
+
+def _normal_silence_ms() -> int:
+    if settings.voice_adaptive_endpointing:
+        return turn_controller.adaptive_silence_ms()
+    return int(settings.voice_vad_silence_ms)
+
+
+def _sync_number_capture(state: CallState, agent_text: str) -> None:
+    """Callers dictate a phone number in groups with pauses, and the normal silence window cuts the number into
+    fragments the agent then cannot use. Right after the agent asks for a number, wait longer for the caller to finish;
+    go back to the normal window after the next reply."""
+    extra = int(settings.voice_number_capture_silence_ms or 0)
+    if extra <= 0 or state.oai_ws is None:
+        return
+    want = conversation_state.asks_for_phone(agent_text)
+    if want == state.number_capture:
+        return
+    state.number_capture = want
+    silence = max(extra, _normal_silence_ms()) if want else _normal_silence_ms()
+    event = {"type": "session.update", "session": {"type": "realtime", "audio": {"input": {
+        "turn_detection": _turn_detection_with_silence(silence)}}}}
+
+    async def _send() -> None:
+        try:
+            await state.oai_ws.send(json.dumps(event))
+            logger.info("voice_number_capture_silence", silence_ms=silence, number_capture=want)
+        except Exception:  # noqa: BLE001
+            logger.warning("voice_number_capture_update_failed", exc_info=True)
+
+    try:
+        asyncio.get_running_loop().create_task(_send())
+    except RuntimeError:
+        pass
+
+
 def _note_agent_reply(state: CallState, text: str) -> None:
     """A reply that was fully spoken (never one the caller cut off)."""
     used_exact, state.reply_used_exact = state.reply_used_exact, False
+    _sync_number_capture(state, text)
     memory = _memory(state)
     if memory is None:
         return

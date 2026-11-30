@@ -701,6 +701,16 @@ async def _system_instructions(
     return result
 
 
+def _transcription_config() -> dict[str, Any]:
+    """Input transcription settings. language="hi" stays a bias hint; the prompt (not supported by whisper-1 in this API
+    shape) steers the newer transcribers toward digits for phone numbers."""
+    model = settings.voice_stt_model or "whisper-1"
+    config: dict[str, Any] = {"model": model, "language": "hi"}
+    if model != "whisper-1" and settings.voice_stt_prompt:
+        config["prompt"] = settings.voice_stt_prompt
+    return config
+
+
 def _session_update_event(instructions: str, *, consent_tool: bool = False) -> dict[str, Any]:
     """Initial session config: mu-law I/O, semantic VAD, shared tool schemas.
 
@@ -772,7 +782,7 @@ def _session_update_event(instructions: str, *, consent_tool: bool = False) -> d
                 # caller's Hindi reply showing up as "And hello" in transcripts)
                 # - the language-matching logic below then dutifully "matched"
                 # the caller's language based on that wrong transcript.
-                "transcription": {"model": "whisper-1", "language": "hi"},
+                "transcription": _transcription_config(),
             },
             "output": {
                 "format": {"type": "audio/pcmu"},
