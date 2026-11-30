@@ -271,7 +271,11 @@ _THINKING_RE = re.compile(
     r"\bjust\s+a\s+(?:minute|second|sec|moment)|\bhold\s+on|\bgive\s+me\s+a\s+(?:minute|second|moment)|"
     r"\blet\s+me\s+think|\bsoch\s+(?:raha|rahi|rha|rhi)\b|\bsochne\s+do|\bsochta\s+hoon|\bsochti\s+hoon|"
     r"\bruko\b|\bruk\s+jao\b|\brukiye\b|\bdekhta\s+hoon|\bdekhti\s+hoon|\bwait\b|"
-    r"एक\s+(?:मिनट|सेकंड|सेकण्ड)|रुको|रुकिए|सोच\s+(?:रहा|रही))"
+    r"\bsuno\b|\bsuniye\b|\bsun\s+lo\b|\bbolne\s+do\b|\bhang\s+on\b|"
+    r"\blisten(?:\s+to\s+me)?(?:\s+first)?\b|\blet\s+me\s+(?:finish|speak|say)\b|"
+    r"\b(?:wait|ruko|ruk\s+jao)\s+(?:for\s+)?(?:\d+|do|two|teen|three|five|paanch)\s+(?:minute|minutes|min|second|seconds|sec)s?\b|"
+    r"\bpehle\s+meri\s+baat\s+(?:suno|suniye|sun\s+lo)|\bmeri\s+baat\s+(?:suno|suniye|sun\s+lo)|"
+    r"एक\s+(?:मिनट|सेकंड|सेकण्ड)|रुको|रुकिए|सोच\s+(?:रहा|रही)|सुनो|सुनिए|सुन\s+लो|बोलने\s+दो|पहले\s+मेरी\s+बात\s+(?:सुनो|सुनिए|सुन\s+लो)|मेरी\s+बात\s+(?:सुनो|सुनिए|सुन\s+लो))"
     r"[\s.,!…\-]*(?:ji|please|na|hai|hoon|toh|ok|okay|sir|madam)?[\s.,!…\-]*$",
     re.IGNORECASE,
 )

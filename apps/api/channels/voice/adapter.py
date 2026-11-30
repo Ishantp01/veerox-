@@ -1264,6 +1264,8 @@ async def _cut_now(oai_ws: Any, call_ws: WebSocket, state: CallState, log: Any, 
 # VOICE_NATIVE_BARGE_IN: the caller must keep speaking this long over the agent before it is stopped, so a cough,
 # a click or a quick "hmm" never cuts it off.
 NATIVE_BARGE_IN_MIN_SPEECH_SECONDS = 0.4
+# VOICE_HUMAN_TURN_TAKING: confident speech (not necessarily unbroken) this long, over the whole utterance, stops the agent.
+NATIVE_BARGE_IN_HUMAN_MIN_SECONDS = 0.5
 # If live transcription has not produced any words, require sustained speech
 # this long before treating the overlap as a real interruption. This protects
 # short acknowledgements while avoiding the slower two-second fallback.
@@ -1291,13 +1293,30 @@ async def _native_barge_in(oai_ws: Any, call_ws: WebSocket, state: CallState, lo
         else:
             # Give the live transcriber time to label a brief "ok" before the energy gate can cut the agent.
             if not state.caller_speaking:
+                # VOICE_HUMAN_TURN_TAKING: the live text lags the voice by 1-4 s, so a short "wait" / "ruko" has no
+                # words yet when it ends. If the energy gate heard real, confident speech, a person would have
+                # stopped: only soft or very short sounds are ignored.
+                if (
+                    settings.voice_human_turn_taking
+                    and state.vad is not None
+                    and state.vad.utterance_confident(NATIVE_BARGE_IN_HUMAN_MIN_SECONDS)
+                ):
+                    log.info("voice_native_barge_in_short_real", speech_s=round(state.vad.utt_seconds, 2))
+                    break
                 log.info("voice_native_barge_in_ignored", reason="no_text_short_burst")
                 return
             if time.monotonic() - started >= NATIVE_BARGE_IN_NO_TEXT_SECONDS:
                 break
         await asyncio.sleep(0.1)
     # Energy gate: a soft or patchy sound is not an interruption even when no transcript has arrived yet.
-    while state.vad is not None and not state.vad.sustained(NATIVE_BARGE_IN_MIN_SPEECH_SECONDS):
+    while (
+        state.vad is not None
+        and not (
+            state.vad.utterance_confident(NATIVE_BARGE_IN_HUMAN_MIN_SECONDS)
+            if settings.voice_human_turn_taking
+            else state.vad.sustained(NATIVE_BARGE_IN_MIN_SPEECH_SECONDS)
+        )
+    ):
         if not state.caller_speaking or time.monotonic() > deadline:
             log.info("voice_vad_gate", cut=False, run_s=round(state.vad.run_seconds, 2), mean=round(state.vad.run_mean_prob, 2))
             return
@@ -1829,6 +1848,43 @@ def _schedule_reply(oai_ws: Any, state: CallState) -> None:
         asyncio.create_task(_fire_pending_reply(oai_ws, state))
 
 
+def _drop_reply_for_wait_request(state: CallState) -> None:
+    """The caller asked us to wait: no reply to this turn, nothing queued to say, and the next thing they say is a
+    fresh turn."""
+    state.reply_pending = False
+    state.restate_next = False
+    state.interrupted_mid_response = False
+    state.overlap_transcripts = []
+    _clear_hold(state)
+    state.latency.event("wait_request_honored")
+    _trace(state, "wait_request_honored", ms_since_commit=_ms_since(state.t_committed))
+
+
+async def _caller_asked_to_wait(state: CallState) -> bool:
+    """True (and the reply is dropped) when this turn ends in "wait" / "ruko" / "ek minute" / "listen to me first".
+
+    The transcript lags the voice by 1-4 s on a phone line, so a short turn with no text yet waits briefly for it
+    (VOICE_WAIT_REQUEST_TRANSCRIPT_MS); a turn whose text is already here is judged at once, with no added delay."""
+    text = state.utterance_text.strip() or (_current_transcript(state) or "").strip()
+    if not text:
+        speech = (
+            state.t_speech_stopped - state.t_speech_started
+            if state.t_speech_started and state.t_speech_stopped >= state.t_speech_started
+            else None
+        )
+        deadline = time.monotonic() + settings.voice_wait_request_transcript_ms / 1000
+        if speech is not None and speech < 2.0:
+            while state.transcripts_outstanding > 0 and time.monotonic() < deadline:
+                if state.caller_speaking:
+                    return True  # they are talking again: their next commit schedules the reply
+                await asyncio.sleep(0.05)
+            text = state.utterance_text.strip() or (_current_transcript(state) or "").strip()
+    if text and turn_controller.thinking_cue(text):
+        _drop_reply_for_wait_request(state)
+        return True
+    return False
+
+
 async def _fire_pending_reply(oai_ws: Any, state: CallState) -> None:
     """Send the held-back reply for the caller's last turn.
 
@@ -1839,6 +1895,8 @@ async def _fire_pending_reply(oai_ws: Any, state: CallState) -> None:
     """
     if state.response_active:
         return  # another scheduled task already reserved the response slot
+    if settings.voice_human_turn_taking and await _caller_asked_to_wait(state):
+        return  # "wait" / "ruko" / "listen first": stay quiet; their next turn is answered normally
     greeting_interrupted, state.greeting_interrupted = state.greeting_interrupted, False
     if state.transcripts_outstanding > 0 and settings.voice_reply_wait_transcript_ms > 0 and not greeting_interrupted:
         if not await _wait_for_own_transcript(state):
@@ -3640,6 +3698,17 @@ async def handle_openai_event(
         if state.pending_user_transcript:
             _caller_is_active(state)
         state.transcripts_outstanding = max(0, state.transcripts_outstanding - 1)
+        if (
+            settings.voice_human_turn_taking
+            and state.pending_user_transcript
+            and turn_controller.thinking_cue(state.pending_user_transcript)
+        ):
+            # The words arrived after the reply was already scheduled (or speaking): stop and stay quiet.
+            was_busy = _agent_busy(state)
+            _drop_reply_for_wait_request(state)
+            if was_busy:
+                await _cut_now(oai_ws, call_ws, state, log, "late_transcript")
+                _drop_reply_for_wait_request(state)  # _cut_now re-arms the pending reply; a wait request cancels it
         overlapping = state.interrupted_mid_response or state.restate_next or state.reply_pending
         if overlapping and _is_backchannel(state.pending_user_transcript):
             # Filler while the agent was talking ("ok", "theek hai"): not a

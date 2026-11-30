@@ -416,6 +416,11 @@ class Settings(BaseSettings):
     # True: a failed Sarvam turn is replayed on ElevenLabs. False: Sarvam only, so its failures stay visible (testing).
     sarvam_fallback_to_elevenlabs: bool = True
     sarvam_streaming_ws: bool = False  # SARVAM_STREAMING_WS: stream text over Sarvam's WebSocket instead of REST clauses
+    # VOICE_HUMAN_TURN_TAKING: a short interruption the energy gate heard as real speech stops the agent even before
+    # its text arrives, and a caller who asks it to wait ("ruko", "ek minute", "listen to me first") is not answered
+    # until they speak again. VOICE_WAIT_REQUEST_TRANSCRIPT_MS: how long a short, text-less turn waits for its transcript.
+    voice_human_turn_taking: bool = False
+    voice_wait_request_transcript_ms: int = 1800
     voice_org_cache_seconds: int = 0  # VOICE_ORG_CACHE_SECONDS: serve the org row from memory at call start (0 = off)
     sarvam_human_pauses: bool = False  # SARVAM_HUMAN_PAUSES: breaths/commas in text sent to Sarvam (human_pauses.py)
     sarvam_fillers: bool = False  # SARVAM_FILLERS: occasional leading "hmm," / "acha," on a turn's first clause
