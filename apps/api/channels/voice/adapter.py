@@ -1540,8 +1540,10 @@ def _begin_live_turn(state: CallState) -> None:
 
 # The live transcriber can reuse one item id across caller turns. Rebind it to a new utterance after a brief lag,
 # except during the short ambiguous window after a recent commit, when the text may still be the previous turn's tail.
-LIVE_REBIND_AFTER_SECONDS = 0.5
-LIVE_REBIND_PREVIOUS_COMMIT_SECONDS = 3.0
+# Measured on prod 2026-11-30: with 0.5 s / 3.0 s, a caller talking over the agent had every live fragment dropped for
+# ~1-2.7 s (ambiguous_tail), so the agent kept talking over them; the transcriber's tail lands within ~1 s of a commit.
+LIVE_REBIND_AFTER_SECONDS = 0.2
+LIVE_REBIND_PREVIOUS_COMMIT_SECONDS = 1.0
 _MAX_TRACKED_LIVE_ITEMS = 64
 
 
