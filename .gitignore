@@ -91,3 +91,6 @@ readme.md
 .env.example
 # Pre-merge customer data snapshots (real chats) - never commit.
 /backups/
+
+# Local CI test key note (never commit)
+ci-secret-encryption-key.txt

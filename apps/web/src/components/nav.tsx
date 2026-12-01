@@ -9,6 +9,7 @@ import {
   FileText,
   Paperclip,
   Brain,
+  Bot,
   MessagesSquare,
   Phone,
   UserCheck,
@@ -71,6 +72,7 @@ const GROUPS: NavGroup[] = [
     items: [
       { href: "/chat", label: "Chat", Icon: MessagesSquare, iconClassName: "text-primary-500" },
       { href: "/calling", label: "AI Calling", Icon: Phone, iconClassName: "text-purple-500" },
+      { href: "/calling/agents", label: "Voice Agents (EL)", Icon: Bot, iconClassName: "text-purple-400" },
       { href: "/whatsapp", label: "AI WhatsApp", Icon: WhatsappIcon, iconClassName: "text-green-500" },
       { href: "/whatsapp/templates", label: "WhatsApp Templates", Icon: FileText, iconClassName: "text-blue-400" },
       { href: "/whatsapp/media", label: "WhatsApp Media", Icon: WhatsappIcon, iconClassName: "text-green-500" },

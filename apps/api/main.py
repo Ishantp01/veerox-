@@ -30,6 +30,7 @@ from apps.api.routers import (
     conversations,
     crm,
     diag,
+    elevenlabs_webhooks,
     follow_ups,
     health,
     lead_follow_ups,
@@ -171,6 +172,7 @@ def create_app() -> FastAPI:
     app.include_router(whatsapp_router)
     app.include_router(voice_router)
     app.include_router(voice_stream_router)
+    app.include_router(elevenlabs_webhooks.router)  # ElevenLabs Agents tool + post-call webhooks
 
     return app
 

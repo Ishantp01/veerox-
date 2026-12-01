@@ -354,6 +354,8 @@ class Settings(BaseSettings):
     voice_if_triggers: bool = False
     # VOICE_GREETING_BARGE_IN: a real question (not "hello?") spoken for 0.4 s+ stops the opening greeting.
     voice_greeting_barge_in: bool = False
+    # VOICE_GREETING_BARGE_IN_ANY: with the above on, ANY speech (even "hello?") for 0.4 s+ stops the greeting.
+    voice_greeting_barge_in_any: bool = False
     voice_instant_ack: bool = False
     voice_ack_hold_ms: int = 120  # wait this long after the caller stops; skip the reaction if the reply has started
 
@@ -366,8 +368,6 @@ class Settings(BaseSettings):
     voice_end_call_enabled: bool = False
     voice_end_call_max_wait_seconds: float = 8.0
     voice_end_call_grace_seconds: float = 0.8
-    # VOICE_GREETING_BARGE_IN_ANY: with the above on, ANY speech (even "hello?") for 0.4 s+ stops the greeting.
-    voice_greeting_barge_in_any: bool = False
     # Recover from ElevenLabs failures (connect error, silence, rejected settings): retry once with
     # safe settings, else play a pre-generated apology and end the call. Never silence.
     voice_tts_recovery: bool = False
@@ -477,6 +477,15 @@ class Settings(BaseSettings):
     meta_phone_number_id: str | None = None
     meta_access_token: str | None = None
     meta_graph_api_version: str = "v21.0"
+
+    # ElevenLabs Agents (voice conversation engine — separate from VOICE_TTS_PROVIDER=elevenlabs which
+    # is TTS-only). ELEVENLABS_AGENTS_ENABLED=false (default) leaves every existing call on the
+    # OpenAI Realtime pipeline, completely unchanged. Set true + Org.voice_agent_provider="elevenlabs_agents"
+    # on a specific org to route that org's calls through ElevenLabs Agents instead.
+    # See ELEVENLABS_AGENTS_INTEGRATION.md for the full rollback procedure.
+    elevenlabs_agents_enabled: bool = False
+    elevenlabs_agents_api_key: str | None = None      # ELEVENLABS_AGENTS_API_KEY
+    elevenlabs_agents_webhook_secret: str | None = None  # ELEVENLABS_AGENTS_WEBHOOK_SECRET
 
     # Public base URL (used for Plivo XML <Stream url=...> and Meta webhook registration)
     public_base_url: str = "https://api.example.com"

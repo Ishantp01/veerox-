@@ -4571,23 +4571,29 @@ async def outbound_call(
     # to the org's persisted preference (PUT /admin/settings/calling), then
     # to failover.py's own automatic ordering if neither is set.
     preferred_provider = payload.provider or (org_record.preferred_voice_provider if org_record else None)
+
+    # Phase 7 — route through provider factory.
+    # ELEVENLABS_AGENTS_ENABLED=false (default) → identical behaviour to before.
+    from apps.api.channels.voice.providers.factory import get_provider_for_org  # noqa: PLC0415
+
+    provider_impl = get_provider_for_org(
+        org_record,
+        plivo_creds,
+        twilio_creds,
+        plivo_from_number=plivo_from,
+        twilio_from_number=twilio_from,
+        preferred_provider=preferred_provider,
+    )
+
     try:
-        result, provider = await voice_failover.initiate_call(
-            plivo_creds,
-            twilio_creds,
-            payload.to_phone,
-            answer_url,
+        call_result = await provider_impl.initiate_call(
+            to_e164=payload.to_phone,
+            answer_url=answer_url,
+            org_id=org_id,
             hangup_url=pilot.outbound_hangup_url(),
-            plivo_from_number=plivo_from,
-            twilio_from_number=twilio_from,
-            preferred_provider=preferred_provider,
         )
     except httpx.HTTPError as exc:
-        logger.exception(
-            "outbound_call_failed",
-            to=payload.to_phone,
-            error=str(exc),
-        )
+        logger.exception("outbound_call_failed", to=payload.to_phone, error=str(exc))
         raise HTTPException(status_code=502, detail="Outbound call failed") from exc
     except voice_capacity.CapacityReached as exc:
         raise HTTPException(status_code=503, detail="The voice server is at its call limit; try again shortly") from exc
@@ -4595,17 +4601,11 @@ async def outbound_call(
         logger.warning("outbound_call_not_configured", to=payload.to_phone, error=str(exc))
         raise HTTPException(status_code=502, detail="Outbound call failed") from exc
 
-    if provider == "twilio":
-        logger.warning("outbound_call_fell_back_to_twilio", to=payload.to_phone)
-
-    request_uuid = result.get("request_uuid") or result.get("sid")
-    call_sid = request_uuid if isinstance(request_uuid, str) else str(uuid4())
-    if isinstance(request_uuid, str):
-        # Start warming up the OpenAI Realtime session right now instead of
-        # waiting for the callee to actually answer — see start_precall_
-        # connect's docstring for why this id is trustworthy for Twilio and
-        # a safe no-op-if-wrong bet for Plivo.
-        start_precall_connect(request_uuid, None, org_id, remote_number=payload.to_phone)
+    call_sid = call_result.call_id or str(uuid4())
+    # Warm up OpenAI Realtime for the ring duration.
+    # Skipped for ElevenLabs Agents — it owns the AI side.
+    if call_result.provider == "openai_realtime" and call_result.call_id:
+        start_precall_connect(call_result.call_id, None, org_id, remote_number=payload.to_phone)
     return OutboundCallOut(call_sid=call_sid, status="queued")
 
 
@@ -4636,3 +4636,307 @@ async def get_kill_switch(
     """Return current kill-switch state for the frontend banner."""
     value = await redis.get(KILL_SWITCH_KEY)
     return KillSwitchOut(enabled=value is not None)
+
+
+# ---------------------------------------------------------------------------
+# Phase 6 — ElevenLabs Agents voice agent CRUD
+# ELEVENLABS_AGENTS_ENABLED=false → these endpoints still work (read/write the
+# DB rows) but initiate_call continues using the existing Plivo/Twilio pipeline.
+# ---------------------------------------------------------------------------
+
+class VoiceAgentOut(BaseModel):
+    id: str
+    name: str
+    provider: str
+    external_agent_id: str | None
+    voice_id: str | None
+    language: str
+    first_message: str | None
+    status: str
+    sync_status: str
+    last_synced_at: str | None
+    script_id: str | None
+    org_voice_provider: str  # Org.voice_agent_provider for this org
+
+
+class VoiceAgentCreateIn(BaseModel):
+    name: str
+    voice_id: str | None = None
+    language: str = "hi"
+    first_message: str | None = None
+    script_id: str | None = None
+
+
+class VoiceAgentUpdateIn(BaseModel):
+    name: str | None = None
+    voice_id: str | None = None
+    language: str | None = None
+    first_message: str | None = None
+    script_id: str | None = None
+    status: str | None = None
+
+
+class OrgVoiceProviderIn(BaseModel):
+    voice_agent_provider: str  # "openai_realtime" | "elevenlabs_agents"
+
+
+@router.get("/voice-agents", response_model=list[VoiceAgentOut])
+async def list_voice_agents(
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> list[VoiceAgentOut]:
+    """List this org's ElevenLabs voice agents."""
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    from sqlalchemy import select as _select
+
+    from apps.api.db.models.org import Org as _Org
+
+    org_record = await db.get(_Org, org)
+    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime") if org_record else "openai_realtime"
+
+    try:
+        from apps.api.db.models.voice_agent import VoiceAgent  # added in Phase 2 migration
+
+        rows = (
+            await db.execute(_select(VoiceAgent).where(VoiceAgent.org_id == org).order_by(VoiceAgent.created_at))
+        ).scalars().all()
+        return [
+            VoiceAgentOut(
+                id=str(r.id),
+                name=r.name,
+                provider=r.provider,
+                external_agent_id=r.external_agent_id,
+                voice_id=r.voice_id,
+                language=r.language,
+                first_message=r.first_message,
+                status=r.status,
+                sync_status=r.sync_status,
+                last_synced_at=r.last_synced_at.isoformat() if r.last_synced_at else None,
+                script_id=str(r.script_id) if r.script_id else None,
+                org_voice_provider=org_provider,
+            )
+            for r in rows
+        ]
+    except Exception:  # noqa: BLE001 — model may not exist yet if migration hasn't run
+        return []
+
+
+@router.post("/voice-agents", response_model=VoiceAgentOut)
+async def create_voice_agent(
+    body: VoiceAgentCreateIn,
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> VoiceAgentOut:
+    """Create a new ElevenLabs voice agent for this org."""
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    from apps.api.db.models.voice_agent import VoiceAgent
+    from apps.api.db.models.org import Org as _Org
+
+    org_record = await db.get(_Org, org)
+    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime") if org_record else "openai_realtime"
+
+    agent = VoiceAgent(
+        org_id=org,
+        name=body.name,
+        voice_id=body.voice_id,
+        language=body.language,
+        first_message=body.first_message,
+        script_id=UUID(body.script_id) if body.script_id else None,
+    )
+    db.add(agent)
+    await db.commit()
+    await db.refresh(agent)
+    return VoiceAgentOut(
+        id=str(agent.id),
+        name=agent.name,
+        provider=agent.provider,
+        external_agent_id=agent.external_agent_id,
+        voice_id=agent.voice_id,
+        language=agent.language,
+        first_message=agent.first_message,
+        status=agent.status,
+        sync_status=agent.sync_status,
+        last_synced_at=agent.last_synced_at.isoformat() if agent.last_synced_at else None,
+        script_id=str(agent.script_id) if agent.script_id else None,
+        org_voice_provider=org_provider,
+    )
+
+
+@router.patch("/voice-agents/{agent_id}", response_model=VoiceAgentOut)
+async def update_voice_agent(
+    agent_id: str,
+    body: VoiceAgentUpdateIn,
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> VoiceAgentOut:
+    """Update an existing voice agent's config."""
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    from apps.api.db.models.voice_agent import VoiceAgent
+    from apps.api.db.models.org import Org as _Org
+
+    agent = await db.get(VoiceAgent, UUID(agent_id))
+    if agent is None or agent.org_id != org:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    if body.name is not None:
+        agent.name = body.name
+    if body.voice_id is not None:
+        agent.voice_id = body.voice_id
+    if body.language is not None:
+        agent.language = body.language
+    if body.first_message is not None:
+        agent.first_message = body.first_message
+    if body.script_id is not None:
+        agent.script_id = UUID(body.script_id)
+    if body.status is not None:
+        agent.status = body.status
+
+    agent.sync_status = "pending"  # mark as needing re-sync
+    await db.commit()
+    await db.refresh(agent)
+
+    org_record = await db.get(_Org, org)
+    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime") if org_record else "openai_realtime"
+
+    return VoiceAgentOut(
+        id=str(agent.id),
+        name=agent.name,
+        provider=agent.provider,
+        external_agent_id=agent.external_agent_id,
+        voice_id=agent.voice_id,
+        language=agent.language,
+        first_message=agent.first_message,
+        status=agent.status,
+        sync_status=agent.sync_status,
+        last_synced_at=agent.last_synced_at.isoformat() if agent.last_synced_at else None,
+        script_id=str(agent.script_id) if agent.script_id else None,
+        org_voice_provider=org_provider,
+    )
+
+
+@router.post("/voice-agents/{agent_id}/sync", response_model=VoiceAgentOut)
+async def sync_voice_agent(
+    agent_id: str,
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> VoiceAgentOut:
+    """Push the latest config to ElevenLabs. Creates the remote agent if it doesn't exist yet."""
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    from datetime import UTC, datetime
+
+    from apps.api.channels.voice.providers.elevenlabs.agent_manager import sync_agent
+    from apps.api.core.crypto import decrypt_secret
+    from apps.api.db.models.org import Org as _Org
+    from apps.api.db.models.script import Script
+    from apps.api.db.models.voice_agent import VoiceAgent
+
+    agent = await db.get(VoiceAgent, UUID(agent_id))
+    if agent is None or agent.org_id != org:
+        raise HTTPException(status_code=404, detail="Agent not found")
+
+    org_record = await db.get(_Org, org)
+    if org_record is None:
+        raise HTTPException(status_code=404, detail="Org not found")
+
+    # Resolve API key: per-org key takes priority over platform key.
+    api_key: str | None = None
+    encrypted = getattr(org_record, "elevenlabs_api_key_encrypted", None)
+    if encrypted:
+        try:
+            api_key = decrypt_secret(encrypted)
+        except Exception:  # noqa: BLE001
+            pass
+    if not api_key:
+        api_key = settings.elevenlabs_agents_api_key
+    if not api_key:
+        raise HTTPException(status_code=503, detail="ElevenLabs API key not configured")
+
+    # Resolve script content.
+    script_text = ""
+    if agent.script_id:
+        script = await db.get(Script, agent.script_id)
+        if script:
+            script_text = script.content
+
+    tool_webhook_base = f"{settings.public_base_url.rstrip('/')}/webhooks/elevenlabs/tools"
+
+    try:
+        external_id = await sync_agent(
+            api_key=api_key,
+            external_agent_id=agent.external_agent_id,
+            name=agent.name,
+            system_prompt=script_text,
+            first_message=agent.first_message,
+            voice_id=agent.voice_id,
+            language=agent.language,
+            tool_webhook_base_url=tool_webhook_base,
+        )
+    except Exception as exc:  # noqa: BLE001
+        agent.sync_status = "failed"
+        await db.commit()
+        raise HTTPException(status_code=502, detail=f"ElevenLabs sync failed: {exc}") from exc
+
+    agent.external_agent_id = external_id
+    agent.sync_status = "synced"
+    agent.last_synced_at = datetime.now(UTC)
+
+    # Keep Org.elevenlabs_agent_id up to date (shortcut for the provider).
+    if hasattr(org_record, "elevenlabs_agent_id"):
+        org_record.elevenlabs_agent_id = external_id
+
+    await db.commit()
+    await db.refresh(agent)
+
+    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime")
+    return VoiceAgentOut(
+        id=str(agent.id),
+        name=agent.name,
+        provider=agent.provider,
+        external_agent_id=agent.external_agent_id,
+        voice_id=agent.voice_id,
+        language=agent.language,
+        first_message=agent.first_message,
+        status=agent.status,
+        sync_status=agent.sync_status,
+        last_synced_at=agent.last_synced_at.isoformat() if agent.last_synced_at else None,
+        script_id=str(agent.script_id) if agent.script_id else None,
+        org_voice_provider=org_provider,
+    )
+
+
+@router.put("/settings/voice-provider", response_model=dict)
+async def set_voice_provider(
+    body: OrgVoiceProviderIn,
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> dict:
+    """Switch this org between openai_realtime and elevenlabs_agents."""
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can change voice provider")
+    from apps.api.db.models.org import Org as _Org
+
+    allowed = {"openai_realtime", "elevenlabs_agents"}
+    if body.voice_agent_provider not in allowed:
+        raise HTTPException(status_code=422, detail=f"voice_agent_provider must be one of {allowed}")
+
+    record = await db.get(_Org, org)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Org not found")
+    if hasattr(record, "voice_agent_provider"):
+        record.voice_agent_provider = body.voice_agent_provider
+    await db.commit()
+    return {"voice_agent_provider": body.voice_agent_provider}

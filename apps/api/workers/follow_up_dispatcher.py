@@ -314,18 +314,30 @@ async def _place_follow_up_call(db: AsyncSession, task_id: UUID, lead: Lead, org
     )
     answer_url = f"{settings.public_base_url.rstrip('/')}/voice/answer?org_id={lead.org_id}"
 
+    # Phase 7 — route through provider factory.
+    # ELEVENLABS_AGENTS_ENABLED=false (default) → identical behaviour to before.
+    from apps.api.channels.voice.providers.factory import get_provider_for_org  # noqa: PLC0415
+
+    provider_impl = get_provider_for_org(
+        org_record,
+        plivo_creds,
+        twilio_creds,
+        plivo_from_number=plivo_from,
+        twilio_from_number=twilio_from,
+        preferred_provider=org_record.preferred_voice_provider if org_record else None,
+    )
+
     try:
-        _, provider = await voice_failover.initiate_call(
-            plivo_creds,
-            twilio_creds,
-            lead.phone,
-            answer_url,
-            plivo_from_number=plivo_from,
-            twilio_from_number=twilio_from,
-            preferred_provider=org_record.preferred_voice_provider if org_record else None,
+        call_result = await provider_impl.initiate_call(
+            to_e164=lead.phone,
+            answer_url=answer_url,
+            org_id=lead.org_id,
         )
-        if provider == "twilio" and not twilio_from:
-            logger.warning("follow_up_dispatcher_fell_back_to_twilio", task_id=str(task_id))
+        logger.info(
+            "follow_up_dispatcher_call_placed",
+            task_id=str(task_id),
+            provider=call_result.provider,
+        )
     except (httpx.HTTPError, RuntimeError):
         logger.warning("follow_up_dispatcher_call_failed", task_id=str(task_id))
         await _resolve_task(task_id, "failed")
@@ -391,25 +403,33 @@ async def _place_callback_call(
     )
     answer_url = f"{settings.public_base_url.rstrip('/')}/voice/answer?org_id={org_id}"
 
+    # Phase 7 — route through provider factory.
+    # ELEVENLABS_AGENTS_ENABLED=false (default) → identical behaviour to before.
+    from apps.api.channels.voice.providers.factory import get_provider_for_org  # noqa: PLC0415
+
+    provider_impl = get_provider_for_org(
+        org_record,
+        plivo_creds,
+        twilio_creds,
+        plivo_from_number=plivo_from,
+        twilio_from_number=twilio_from,
+        preferred_provider=org_record.preferred_voice_provider if org_record else None,
+    )
+
     try:
-        _, provider = await voice_failover.initiate_call(
-            plivo_creds,
-            twilio_creds,
-            phone,
-            answer_url,
-            plivo_from_number=plivo_from,
-            twilio_from_number=twilio_from,
-            preferred_provider=org_record.preferred_voice_provider if org_record else None,
+        call_result = await provider_impl.initiate_call(
+            to_e164=phone,
+            answer_url=answer_url,
+            org_id=org_id,
         )
-        if provider == "twilio" and not twilio_from:
-            logger.warning(
-                "follow_up_dispatcher_callback_fell_back_to_twilio", appointment_id=str(appointment_id)
-            )
+        logger.info(
+            "follow_up_dispatcher_callback_placed",
+            appointment_id=str(appointment_id),
+            provider=call_result.provider,
+        )
     except (httpx.HTTPError, RuntimeError):
         logger.warning("follow_up_dispatcher_callback_call_failed", appointment_id=str(appointment_id))
         return
-
-    logger.info("follow_up_dispatcher_callback_placed", appointment_id=str(appointment_id))
 
 
 async def _dispatch_due_callbacks() -> None:

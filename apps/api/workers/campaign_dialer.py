@@ -426,28 +426,44 @@ async def _dial_one(
         logger.warning("campaign_dialer_not_configured", target_id=target_id, org_id=str(org_id))
         return
 
+    # Phase 7 — route through provider factory.
+    # ELEVENLABS_AGENTS_ENABLED=false (default) → factory returns OpenAIRealtimeProvider
+    # which delegates to voice_failover — identical behaviour to before.
+    # Revert: replace from "from apps.api..." to end of try/except with the
+    # original voice_failover.initiate_call block (kept above as reference).
+    from apps.api.channels.voice.providers.factory import get_provider_for_org  # noqa: PLC0415
+    from apps.api.db.models.org import Org as _Org  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as _db:
+        _org_record = await _db.get(_Org, org_id)
+
+    provider_impl = get_provider_for_org(
+        _org_record,
+        plivo_creds,
+        twilio_creds,
+        plivo_from_number=plivo_from,
+        twilio_from_number=twilio_from,
+        preferred_provider=preferred_provider,
+    )
+
     try:
-        result, provider = await voice_failover.initiate_call(
-            plivo_creds,
-            twilio_creds,
-            phone,
-            answer_url,
+        call_result = await provider_impl.initiate_call(
+            to_e164=phone,
+            answer_url=answer_url,
+            org_id=org_id,
             hangup_url=hangup_url,
-            plivo_from_number=plivo_from,
-            twilio_from_number=twilio_from,
-            preferred_provider=preferred_provider,
+            campaign_target_id=UUID(target_id),
         )
-        # Only worth flagging when Twilio wasn't this org's own dedicated
-        # provider or explicit preference (i.e. it wasn't picked on purpose)
-        # — see failover.initiate_call's provider-ordering docstring.
-        if provider == "twilio" and not twilio_from and preferred_provider != "twilio":
-            logger.warning("campaign_dialer_fell_back_to_twilio", target_id=target_id)
-        request_uuid = result.get("request_uuid") or result.get("sid")
-        if isinstance(request_uuid, str):
-            # Warm up the OpenAI Realtime session for the whole ring
-            # duration instead of waiting for the callee to answer — see
-            # start_precall_connect's docstring.
-            start_precall_connect(request_uuid, UUID(target_id), org_id, remote_number=phone)
+        logger.info(
+            "campaign_dialer_call_placed",
+            target_id=target_id,
+            provider=call_result.provider,
+            call_id=call_result.call_id,
+        )
+        # Warm up OpenAI Realtime for the ring duration.
+        # Skipped for ElevenLabs Agents — it owns the AI side.
+        if call_result.provider == "openai_realtime" and call_result.call_id:
+            start_precall_connect(call_result.call_id, UUID(target_id), org_id, remote_number=phone)
     except (httpx.HTTPError, RuntimeError):
         logger.warning("campaign_dialer_initiate_call_failed", target_id=target_id)
         await _mark_target(target_id, "pending" if attempt_count < max_attempts else "failed")

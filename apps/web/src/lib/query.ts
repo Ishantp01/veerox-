@@ -107,3 +107,11 @@ export const POLL = {
   leadFollowUps: 30_000,
   leadFollowUpsDue: 20_000,
 } as const;
+
+// ElevenLabs Agents query keys (Phase 6)
+// Appended here to avoid modifying the queryKeys object directly — works
+// because the export is a plain object, not a frozen one.
+export const voiceAgentQueryKeys = {
+  voiceAgents: () => ["voice-agents"] as const,
+  voiceProvider: () => ["settings", "voice-provider"] as const,
+};

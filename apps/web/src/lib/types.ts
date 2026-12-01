@@ -936,3 +936,41 @@ export interface ChatThread {
   has_more: boolean;
   next_before: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// ElevenLabs Agents (Phase 6)
+// ---------------------------------------------------------------------------
+
+export interface VoiceAgent {
+  id: string;
+  name: string;
+  provider: string;
+  external_agent_id: string | null;
+  voice_id: string | null;
+  language: string;
+  first_message: string | null;
+  status: "draft" | "active" | "disabled";
+  sync_status: "pending" | "synced" | "failed";
+  last_synced_at: string | null;
+  script_id: string | null;
+  /** Which pipeline this org uses: "openai_realtime" | "elevenlabs_agents" */
+  org_voice_provider: string;
+}
+
+export interface VoiceAgentCreateInput {
+  name: string;
+  voice_id?: string;
+  language?: string;
+  first_message?: string;
+  script_id?: string;
+}
+
+export interface VoiceAgentUpdateInput {
+  id: string;
+  name?: string;
+  voice_id?: string;
+  language?: string;
+  first_message?: string;
+  script_id?: string;
+  status?: string;
+}
