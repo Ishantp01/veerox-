@@ -204,7 +204,7 @@ def bridge_env(monkeypatch: pytest.MonkeyPatch):
         return "wss://fake"
 
     async def load_org(org_id):
-        return _org()
+        return _org(voice_greeting="Namaste, main Veerox ki AI assistant hoon.")
 
     async def hangup(org, call_uuid):
         env["hangups"].append(call_uuid)
@@ -217,6 +217,34 @@ def bridge_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(stream_bridge, "_load_org", load_org)
     monkeypatch.setattr(stream_bridge, "_hangup_plivo", hangup)
     monkeypatch.setattr(stream_bridge, "save_conversation_later", save_later)
+
+    env["agent_config"] = {
+        "platform_settings": {
+            "overrides": {
+                "conversation_config_override": {
+                    "agent": {"prompt": {"prompt": True}, "first_message": True}
+                }
+            }
+        }
+    }
+
+    async def get_agent(api_key, agent_id, log):
+        return env["agent_config"]
+
+    async def agent_script(org_id, agent_id):
+        return SimpleNamespace(content="Script text")
+
+    async def build_instructions(bridge, script):
+        env["instructions_for"] = (bridge.org_id, bridge.caller, script.content)
+        return "FULL OPENAI-STYLE INSTRUCTIONS"
+
+    async def record_seconds(bridge, seconds, log):
+        env["metered"] = (bridge.call_uuid, seconds)
+
+    monkeypatch.setattr(stream_bridge, "_safe_get_agent", get_agent)
+    monkeypatch.setattr(stream_bridge, "_agent_script", agent_script)
+    monkeypatch.setattr(stream_bridge, "_build_instructions", build_instructions)
+    monkeypatch.setattr(stream_bridge, "_record_call_seconds", record_seconds)
     monkeypatch.setattr(stream_bridge, "_MAX_TAIL_WAIT_SECONDS", 0.2)
 
     def use_agent(agent: FakeAgent) -> None:
@@ -348,3 +376,37 @@ async def test_number_setting_accepts_plivo_stream(
     await db_session.refresh(org)
     assert (org.elevenlabs_telephony, org.elevenlabs_phone_number_id) == ("plivo_stream", None)
     assert admin_router  # imported for the route
+
+
+def test_sends_openai_parity_instructions_greeting_and_meters(bridge_env) -> None:
+    agent = FakeAgent(end_after_pong=True)
+    bridge_env["use_agent"](agent)
+    with bridge_env["client"].websocket_connect(_ws_path()) as ws:
+        ws.send_text(json.dumps({"event": "media", "media": {"payload": "dXNlcg=="}}))
+        ws.receive_text()
+        ws.receive_text()
+        time.sleep(1.0)
+    override = agent.sent[0]["conversation_config_override"]["agent"]
+    assert override["prompt"] == {"prompt": "FULL OPENAI-STYLE INSTRUCTIONS"}
+    assert override["first_message"] == "Namaste, main Veerox ki AI assistant hoon."
+    assert bridge_env["instructions_for"] == (ORG, "+919800000001", "Script text")
+    call_uuid, seconds = bridge_env["metered"]
+    assert call_uuid == "call_1" and seconds >= 0  # metered (fake call is near-instant)
+
+
+def test_agent_without_override_permission_gets_no_override(bridge_env) -> None:
+    bridge_env["agent_config"] = {"platform_settings": {"overrides": {}}}
+    agent = FakeAgent(end_after_pong=False)
+    bridge_env["use_agent"](agent)
+    with bridge_env["client"].websocket_connect(_ws_path()) as ws:
+        ws.send_text(json.dumps({"event": "stop"}))
+    assert "conversation_config_override" not in agent.sent[0]
+
+
+def test_sync_allows_per_call_prompt_and_greeting() -> None:
+    payload = agent_manager._build_agent_payload("n", "p", None, None)
+    agent_overrides = payload["platform_settings"]["overrides"]["conversation_config_override"][
+        "agent"
+    ]
+    assert agent_overrides["prompt"] == {"prompt": True}
+    assert agent_overrides["first_message"] is True

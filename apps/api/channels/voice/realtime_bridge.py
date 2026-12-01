@@ -587,7 +587,10 @@ def _greeting_response_instructions(session_instructions: str, greeting: str, or
 
 
 async def _system_instructions(
-    campaign_target_id: UUID | None, org_id: UUID | None, remote_number: str | None = None
+    campaign_target_id: UUID | None,
+    org_id: UUID | None,
+    remote_number: str | None = None,
+    script: Any = None,
 ) -> str:
     """Base script, in order: the campaign's own pinned script (Script via
     CallCampaign.script_id), else the org's default script (Script with
@@ -615,6 +618,11 @@ async def _system_instructions(
             if script is not None:
                 base = script.content
                 source, picked = "campaign_pinned", script
+        elif script is not None and (script.content or "").strip():
+            # ElevenLabs Agents bridge: the agent card's own Script row (stream_bridge.py),
+            # treated exactly like an org default script.
+            base = script.content
+            source, picked = "elevenlabs_agent", script
         elif org_id is not None:
             # Voice scripts only: WhatsApp has its own default per org, and picking that one up here made calls
             # ignore the script chosen in settings. Newest first so a stray second default is still deterministic.

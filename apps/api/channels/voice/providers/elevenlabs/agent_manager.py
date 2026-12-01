@@ -80,6 +80,15 @@ def _build_agent_payload(
 
     payload: dict[str, Any] = {
         "name": name,
+        # Per-call overrides the Plivo bridge sends (stream_bridge.py): the same
+        # instructions the OpenAI agent gets for this call, and the org greeting.
+        "platform_settings": {
+            "overrides": {
+                "conversation_config_override": {
+                    "agent": {"prompt": {"prompt": True}, "first_message": True, "language": True}
+                }
+            }
+        },
         "conversation_config": {
             "turn": {
                 "interruption_ignore_terms": list(BACKCHANNEL_IGNORE_TERMS),

@@ -25,6 +25,14 @@ Flow:
 
 Tool calls and their per-org token work exactly as for ElevenLabs telephony:
 the dynamic variables are sent in ``conversation_initiation_client_data``.
+
+Parity with the OpenAI agent: each call's prompt is built by the same
+``realtime_bridge._system_instructions`` (script, date/time, WhatsApp file +
+template catalogs, social links, brand/style, consent prompt, campaign
+criteria, script-authority rules) and sent as a per-call override, with the
+org's own greeting as the first message — only when the agent allows those
+overrides (set on Sync), so an agent synced before this never fails a call.
+Call duration is metered as ``voice_seconds`` like OpenAI calls.
 """
 
 from __future__ import annotations
@@ -248,6 +256,8 @@ class _Bridge:
     conversation_id: str | None = None
     playback_end: float = 0.0
     ended_by: str = ""  # "agent" | "caller" | "error"
+    started_at: float = 0.0
+    override: dict[str, Any] | None = None
 
 
 async def _load_org(org_id: UUID) -> Any:
@@ -281,7 +291,96 @@ def _initiation_message(bridge: _Bridge) -> dict[str, Any]:
     token = tool_token(bridge.org_id)
     if token:
         variables[TOOL_TOKEN_VARIABLE] = token
-    return {"type": "conversation_initiation_client_data", "dynamic_variables": variables}
+    message: dict[str, Any] = {"type": "conversation_initiation_client_data", "dynamic_variables": variables}
+    if bridge.override:
+        message["conversation_config_override"] = bridge.override
+    return message
+
+
+def _allowed_overrides(agent: dict[str, Any]) -> tuple[bool, bool]:
+    """(prompt override allowed, first_message override allowed) on this agent."""
+    allowed = (
+        ((agent.get("platform_settings") or {}).get("overrides") or {}).get("conversation_config_override") or {}
+    ).get("agent") or {}
+    return bool((allowed.get("prompt") or {}).get("prompt")), bool(allowed.get("first_message"))
+
+
+async def _agent_script(org_id: UUID, external_agent_id: str) -> Any:
+    """The Script row attached to this org's VoiceAgent card, if any."""
+    from apps.api.db.models.script import Script  # noqa: PLC0415
+    from apps.api.db.models.voice_agent import VoiceAgent  # noqa: PLC0415
+
+    async with AsyncSessionLocal() as db:
+        script_id = (
+            await db.execute(
+                select(VoiceAgent.script_id)
+                .where(VoiceAgent.org_id == org_id, VoiceAgent.external_agent_id == external_agent_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        return await db.get(Script, script_id) if script_id else None
+
+
+async def _build_instructions(bridge: _Bridge, script: Any) -> str:
+    """The exact instructions the OpenAI voice agent would get for this call."""
+    from apps.api.channels.voice.realtime_bridge import _system_instructions  # noqa: PLC0415
+
+    target = None
+    if bridge.campaign_target_id:
+        with contextlib.suppress(ValueError):
+            target = UUID(bridge.campaign_target_id)
+    return await _system_instructions(target, bridge.org_id, bridge.caller, script=script)
+
+
+async def call_overrides(bridge: _Bridge, org: Any, agent: dict[str, Any] | None, log: Any) -> dict[str, Any] | None:
+    """Per-call ``conversation_config_override`` for parity with the OpenAI agent, or None."""
+    if agent is None:
+        return None
+    prompt_ok, greeting_ok = _allowed_overrides(agent)
+    if not prompt_ok and not greeting_ok:
+        log.warning("elevenlabs_stream_overrides_not_allowed", hint="Sync the agent to enable per-call instructions")
+        return None
+    override: dict[str, Any] = {}
+    if prompt_ok:
+        try:
+            script = await _agent_script(bridge.org_id, bridge.agent_id)
+            override["prompt"] = {"prompt": await _build_instructions(bridge, script)}
+        except Exception:  # noqa: BLE001 — fall back to the agent's own prompt, never fail the call
+            log.warning("elevenlabs_stream_instructions_failed", exc_info=True)
+    greeting = (getattr(org, "voice_greeting", None) or "").strip()
+    if greeting_ok and greeting:
+        override["first_message"] = greeting
+    return {"agent": override} if override else None
+
+
+async def _record_call_seconds(bridge: _Bridge, seconds: float, log: Any) -> None:
+    """Meter the call like the OpenAI bridge's end-of-call voice_seconds event (idempotent per call)."""
+    if not bridge.call_uuid or seconds <= 0:
+        return
+    from apps.api.core.usage import deterministic_event_id, record_usage  # noqa: PLC0415
+
+    try:
+        async with AsyncSessionLocal() as db:
+            await record_usage(
+                db,
+                organization_id=bridge.org_id,
+                event_id=deterministic_event_id("voice_call_ended", bridge.call_uuid),
+                service="voice",
+                usage_type="voice_seconds",
+                quantity=round(seconds, 2),
+                unit="seconds",
+                provider="plivo",
+                source="elevenlabs_stream",
+                request_id=bridge.call_uuid,
+                metadata={
+                    "engine": "elevenlabs_agents",
+                    "conversation_id": bridge.conversation_id,
+                    **({"campaign": True} if bridge.campaign_target_id else {}),
+                },
+            )
+            await db.commit()
+    except Exception:  # noqa: BLE001
+        log.warning("elevenlabs_stream_usage_failed", exc_info=True)
 
 
 async def _caller_to_agent(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, log: Any) -> None:
@@ -348,10 +447,23 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
     bridge.ended_by = bridge.ended_by or "agent"
 
 
+async def _safe_get_agent(api_key: str, agent_id: str, log: Any) -> dict[str, Any] | None:
+    try:
+        return await el_client.get_agent(api_key, agent_id)
+    except Exception:  # noqa: BLE001 — without it we just skip the per-call overrides
+        log.warning("elevenlabs_stream_get_agent_failed", exc_info=True)
+        return None
+
+
 async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
     log = logger.bind(call_uuid=bridge.call_uuid, org_id=str(bridge.org_id))
+    bridge.started_at = time.monotonic()
     try:
-        signed = await el_client.get_signed_url(bridge.api_key, bridge.agent_id)
+        signed, agent_config = await asyncio.gather(
+            el_client.get_signed_url(bridge.api_key, bridge.agent_id),
+            _safe_get_agent(bridge.api_key, bridge.agent_id, log),
+        )
+        bridge.override = await call_overrides(bridge, org, agent_config, log)
         async with _connect_agent(signed) as agent_ws:
             await agent_ws.send(json.dumps(_initiation_message(bridge)))
             tasks = [
@@ -373,7 +485,15 @@ async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
         bridge.ended_by = "error"
         log.error("elevenlabs_stream_failed", error_type=type(exc).__name__, error=str(exc)[:200])
 
-    log.info("elevenlabs_stream_ended", ended_by=bridge.ended_by, conversation_id=bridge.conversation_id)
+    call_seconds = time.monotonic() - bridge.started_at
+    log.info(
+        "elevenlabs_stream_ended",
+        ended_by=bridge.ended_by,
+        conversation_id=bridge.conversation_id,
+        seconds=round(call_seconds, 1),
+        per_call_instructions=bool(bridge.override and bridge.override["agent"].get("prompt")),
+    )
+    await _record_call_seconds(bridge, call_seconds, log)
     if bridge.ended_by in ("agent", "error"):
         # Let the farewell finish playing, then end the phone call (keepCallAlive
         # would otherwise hold the line open in silence).
