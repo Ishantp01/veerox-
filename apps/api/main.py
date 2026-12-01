@@ -63,7 +63,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         _log = _structlog.get_logger("migrations")
         _ini = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))), "alembic.ini")
         _cfg = _AlembicConfig(_ini)
-        _alembic_command.upgrade(_cfg, "head")
+        # In a worker thread: migrations/env.py calls asyncio.run(), which
+        # refuses to run inside this already-running event loop ("asyncio.run()
+        # cannot be called from a running event loop") — that silently skipped
+        # every startup migration until this was moved off the loop.
+        import asyncio as _asyncio
+
+        await _asyncio.to_thread(_alembic_command.upgrade, _cfg, "head")
         _log.info("migrations_ok")
     except Exception as _exc:  # noqa: BLE001 — a migration failure must surface but not crash startup
         import structlog as _structlog
