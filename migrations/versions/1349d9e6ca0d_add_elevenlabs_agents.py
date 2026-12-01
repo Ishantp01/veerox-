@@ -1,10 +1,10 @@
 """Add ElevenLabs Agents tables and columns.
 
 Additive only — no existing columns altered or dropped.
-Rollback: ``alembic downgrade a1b2c3d4e5f6-1`` removes all changes cleanly.
+Rollback: ``alembic downgrade 1349d9e6ca0d-1`` removes all changes cleanly.
 
-Revision ID: a1b2c3d4e5f6
-Revises: ff01f483aa4d
+Revision ID: 1349d9e6ca0d
+Revises: c3e5a7b9d1f2
 Create Date: 2026-12-01
 """
 
@@ -14,8 +14,8 @@ from alembic import op
 import sqlalchemy as sa
 
 # revision identifiers, used by Alembic.
-revision: str = "a1b2c3d4e5f6"
-down_revision: str = "ff01f483aa4d"
+revision: str = "1349d9e6ca0d"
+down_revision: str = "c3e5a7b9d1f2"
 branch_labels = None
 depends_on = None
 

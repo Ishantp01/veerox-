@@ -3,7 +3,15 @@
 Wraps the ElevenLabs Agents API with explicit timeouts, structured logging
 and error normalisation.  Credentials are passed explicitly — no globals.
 
-Reference: https://elevenlabs.io/docs/api-reference/agents
+Endpoints verified against the official docs on 2026-12-01:
+  - POST /v1/convai/agents/create, GET/PATCH /v1/convai/agents/{agent_id}
+  - POST /v1/convai/tools, PATCH /v1/convai/tools/{tool_id}
+  - POST /v1/convai/twilio/outbound-call
+  - POST /v1/convai/sip-trunk/outbound-call
+  - Post-call webhook header ``ElevenLabs-Signature``
+
+There is no documented API to hang up a live call; the agent ends calls
+itself via the ``end_call`` system tool.
 
 See ELEVENLABS_AGENTS_INTEGRATION.md for rollback instructions.
 """
@@ -13,7 +21,8 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
-from typing import Any
+import time
+from typing import Any, Literal
 
 import httpx
 import structlog
@@ -26,6 +35,12 @@ _TIMEOUT = httpx.Timeout(10.0, connect=5.0)
 # Shared connection pool — reused across calls, same pattern as plivo_client.py.
 _http = httpx.AsyncClient(timeout=_TIMEOUT)
 
+# Post-call webhook signatures older than this are rejected (replay defence).
+# Matches the ElevenLabs SDK's construct_event default.
+WEBHOOK_TOLERANCE_SECS = 30 * 60
+
+Telephony = Literal["twilio", "sip_trunk"]
+
 
 def _headers(api_key: str) -> dict[str, str]:
     return {"xi-api-key": api_key, "Content-Type": "application/json"}
@@ -37,7 +52,7 @@ def _headers(api_key: str) -> dict[str, str]:
 
 
 async def create_agent(api_key: str, payload: dict[str, Any]) -> dict[str, Any]:
-    """POST /v1/convai/agents/create — create a new agent. Returns the agent dict."""
+    """POST /v1/convai/agents/create — create a new agent. Response has ``agent_id``."""
     r = await _http.post(
         f"{_BASE}/convai/agents/create",
         headers=_headers(api_key),
@@ -77,6 +92,37 @@ async def list_agents(api_key: str) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Tools (attached to agents via conversation_config.agent.prompt.tool_ids)
+# ---------------------------------------------------------------------------
+
+
+async def create_tool(api_key: str, tool_config: dict[str, Any]) -> str:
+    """POST /v1/convai/tools — create a workspace tool. Returns the tool ``id``."""
+    r = await _http.post(
+        f"{_BASE}/convai/tools",
+        headers=_headers(api_key),
+        content=json.dumps({"tool_config": tool_config}),
+    )
+    r.raise_for_status()
+    tool_id: str = r.json().get("id") or ""
+    if not tool_id:
+        raise RuntimeError("ElevenLabs create_tool returned no id")
+    logger.info("elevenlabs_tool_created", tool_id=tool_id, name=tool_config.get("name"))
+    return tool_id
+
+
+async def update_tool(api_key: str, tool_id: str, tool_config: dict[str, Any]) -> None:
+    """PATCH /v1/convai/tools/{tool_id} — replace a tool's config."""
+    r = await _http.patch(
+        f"{_BASE}/convai/tools/{tool_id}",
+        headers=_headers(api_key),
+        content=json.dumps({"tool_config": tool_config}),
+    )
+    r.raise_for_status()
+    logger.info("elevenlabs_tool_updated", tool_id=tool_id)
+
+
+# ---------------------------------------------------------------------------
 # Outbound call initiation
 # ---------------------------------------------------------------------------
 
@@ -84,26 +130,42 @@ async def list_agents(api_key: str) -> list[dict[str, Any]]:
 async def initiate_outbound_call(
     api_key: str,
     agent_id: str,
+    agent_phone_number_id: str,
     to_e164: str,
-    from_number: str | None = None,
-    metadata: dict[str, Any] | None = None,
+    telephony: Telephony = "twilio",
+    dynamic_variables: dict[str, Any] | None = None,
+    ringing_timeout_secs: int | None = None,
 ) -> dict[str, Any]:
-    """POST /v1/convai/agents/{agent_id}/call — place an outbound call.
+    """Place an outbound call through an ElevenLabs-managed phone number.
 
-    Returns the raw response which should contain a ``call_id``.
-    Raises ``httpx.HTTPStatusError`` on a non-2xx response.
+    - Twilio:    POST /v1/convai/twilio/outbound-call   → {success, message, conversation_id, callSid}
+    - SIP trunk: POST /v1/convai/sip-trunk/outbound-call → {success, message, conversation_id, sip_call_id}
 
-    NOTE: exact payload shape should be verified against live ElevenLabs
-    account before trusting in production.
+    ``agent_phone_number_id`` is the ID ElevenLabs assigned when the number was
+    imported into the workspace (not the E.164 number itself).
+
+    ``dynamic_variables`` reach the agent and its tools as ``{{name}}`` and come
+    back on the post-call webhook under
+    ``data.conversation_initiation_client_data.dynamic_variables``.
+
+    Returns a normalised dict: ``conversation_id``, ``call_sid`` (Twilio CallSid
+    or SIP Call-ID), ``raw``.
+    Raises ``httpx.HTTPStatusError`` on non-2xx, ``RuntimeError`` when
+    ElevenLabs answers 200 with ``success: false``.
     """
-    payload: dict[str, Any] = {"to_number": to_e164}
-    if from_number:
-        payload["from_number"] = from_number
-    if metadata:
-        payload["metadata"] = metadata
+    path = "twilio/outbound-call" if telephony == "twilio" else "sip-trunk/outbound-call"
+    payload: dict[str, Any] = {
+        "agent_id": agent_id,
+        "agent_phone_number_id": agent_phone_number_id,
+        "to_number": to_e164,
+    }
+    if dynamic_variables:
+        payload["conversation_initiation_client_data"] = {"dynamic_variables": dynamic_variables}
+    if ringing_timeout_secs:
+        payload["telephony_call_config"] = {"ringing_timeout_secs": ringing_timeout_secs}
 
     r = await _http.post(
-        f"{_BASE}/convai/agents/{agent_id}/call",
+        f"{_BASE}/convai/{path}",
         headers=_headers(api_key),
         content=json.dumps(payload),
     )
@@ -112,38 +174,39 @@ async def initiate_outbound_call(
     except httpx.HTTPStatusError as exc:
         logger.warning(
             "elevenlabs_initiate_call_failed",
-            to=to_e164,
             agent_id=agent_id,
+            telephony=telephony,
             status=exc.response.status_code,
         )
         raise
     data: dict[str, Any] = r.json()
-    logger.info("elevenlabs_call_initiated", to=to_e164, call_id=data.get("call_id"))
-    return data
+    if not data.get("success", False):
+        logger.warning(
+            "elevenlabs_initiate_call_rejected",
+            agent_id=agent_id,
+            telephony=telephony,
+            message=data.get("message"),
+        )
+        raise RuntimeError(f"ElevenLabs refused the call: {data.get('message')}")
+
+    call_sid = data.get("callSid") or data.get("sip_call_id")
+    logger.info(
+        "elevenlabs_call_initiated",
+        conversation_id=data.get("conversation_id"),
+        call_sid=call_sid,
+        telephony=telephony,
+    )
+    return {"conversation_id": data.get("conversation_id"), "call_sid": call_sid, "raw": data}
 
 
 async def end_call(api_key: str, call_id: str) -> str:
-    """DELETE /v1/convai/calls/{call_id} — hang up a live call.
+    """ElevenLabs has no documented hang-up endpoint for agent calls.
 
-    Returns ``"ok"``, ``"already_ended"`` or ``"failed"``.  Never raises.
+    The agent ends calls itself via the ``end_call`` system tool. Returns
+    ``"unsupported"`` so callers know nothing was done. Never raises.
     """
-    try:
-        r = await _http.delete(
-            f"{_BASE}/convai/calls/{call_id}",
-            headers=_headers(api_key),
-        )
-        if r.status_code in (404, 410):
-            return "already_ended"
-        r.raise_for_status()
-        logger.info("elevenlabs_call_ended", call_id=call_id)
-        return "ok"
-    except httpx.HTTPError as exc:
-        logger.warning(
-            "elevenlabs_end_call_failed",
-            call_id=call_id,
-            error_type=type(exc).__name__,
-        )
-        return "failed"
+    logger.info("elevenlabs_end_call_unsupported", call_id=call_id)
+    return "unsupported"
 
 
 # ---------------------------------------------------------------------------
@@ -155,20 +218,31 @@ def verify_webhook_signature(
     secret: str,
     raw_body: bytes,
     signature_header: str,
+    now: float | None = None,
+    tolerance_secs: int = WEBHOOK_TOLERANCE_SECS,
 ) -> bool:
-    """Verify an ElevenLabs webhook HMAC-SHA256 signature.
+    """Verify an ElevenLabs post-call webhook signature.
 
-    ElevenLabs sends ``X-ElevenLabs-Signature: sha256=<hex>`` on every
-    post-call webhook.  Returns True when valid.
-
-    NOTE: exact header name and format must be confirmed against live
-    ElevenLabs webhooks before relying on this in production.
+    Header ``ElevenLabs-Signature: t=<unix_ts>,v0=<hex>`` where
+    ``hex = HMAC_SHA256(secret, f"{t}.{raw_body}")`` — the scheme the official
+    SDK's ``construct_event`` checks. Rejects timestamps older than
+    ``tolerance_secs``. Returns False (never raises) on any problem.
     """
+    if not secret or not signature_header:
+        return False
     try:
-        expected = hmac.new(
-            secret.encode(), raw_body, hashlib.sha256
-        ).hexdigest()
-        sent = signature_header.removeprefix("sha256=")
+        parts = dict(
+            p.split("=", 1) for p in signature_header.split(",") if "=" in p
+        )
+        timestamp = parts.get("t", "").strip()
+        sent = parts.get("v0", "").strip()
+        if not timestamp or not sent:
+            return False
+        current = time.time() if now is None else now
+        if current - int(timestamp) > tolerance_secs:
+            return False
+        signed = f"{timestamp}.".encode() + raw_body
+        expected = hmac.new(secret.encode(), signed, hashlib.sha256).hexdigest()
         return hmac.compare_digest(expected, sent)
     except Exception:  # noqa: BLE001
         return False

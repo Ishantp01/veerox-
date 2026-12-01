@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from typing import Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -486,6 +487,11 @@ class Settings(BaseSettings):
     elevenlabs_agents_enabled: bool = False
     elevenlabs_agents_api_key: str | None = None      # ELEVENLABS_AGENTS_API_KEY
     elevenlabs_agents_webhook_secret: str | None = None  # ELEVENLABS_AGENTS_WEBHOOK_SECRET
+    # ID ElevenLabs assigns to a phone number imported into the workspace (Phone Numbers page),
+    # NOT the E.164 number. Platform default until per-org numbers are mapped.
+    elevenlabs_agents_phone_number_id: str | None = None  # ELEVENLABS_AGENTS_PHONE_NUMBER_ID
+    # How that number is connected to ElevenLabs: "twilio" (native import) or "sip_trunk" (e.g. Plivo).
+    elevenlabs_agents_telephony: Literal["twilio", "sip_trunk"] = "twilio"  # ELEVENLABS_AGENTS_TELEPHONY
 
     # Public base URL (used for Plivo XML <Stream url=...> and Meta webhook registration)
     public_base_url: str = "https://api.example.com"

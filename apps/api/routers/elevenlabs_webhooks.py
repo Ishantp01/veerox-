@@ -51,7 +51,7 @@ def _verify_request(request: Request, raw_body: bytes) -> bool:
     secret = settings.elevenlabs_agents_webhook_secret
     if not secret:
         return True
-    sig = request.headers.get("X-ElevenLabs-Signature", "")
+    sig = request.headers.get("ElevenLabs-Signature", "")
     return verify_webhook_signature(secret, raw_body, sig)
 
 

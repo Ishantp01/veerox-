@@ -38,7 +38,7 @@ async def handle_post_call_webhook(request: Request) -> Response:
 
     # Signature check — only enforced when a secret is configured.
     if settings.elevenlabs_agents_webhook_secret:
-        sig = request.headers.get("X-ElevenLabs-Signature", "")
+        sig = request.headers.get("ElevenLabs-Signature", "")
         if not verify_webhook_signature(settings.elevenlabs_agents_webhook_secret, raw_body, sig):
             logger.warning("elevenlabs_post_call_signature_rejected")
             return Response(status_code=403)

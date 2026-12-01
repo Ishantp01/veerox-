@@ -56,8 +56,12 @@ class ElevenLabsAgentsProvider(VoiceProvider):
     def name(self) -> str:
         return "elevenlabs_agents"
 
+    def _phone_number_id(self) -> str | None:
+        """ElevenLabs-side ID of the number the agent dials from (platform default for now)."""
+        return settings.elevenlabs_agents_phone_number_id
+
     def is_configured(self) -> bool:
-        return bool(self._api_key and self._agent_id())
+        return bool(self._api_key and self._agent_id() and self._phone_number_id())
 
     async def initiate_call(
         self,
@@ -65,7 +69,7 @@ class ElevenLabsAgentsProvider(VoiceProvider):
         answer_url: str,          # not used by ElevenLabs — ElevenLabs manages the call
         org_id: UUID,
         hangup_url: str | None = None,
-        from_number: str | None = None,
+        from_number: str | None = None,  # ignored — the imported ElevenLabs number is the caller ID
         campaign_target_id: UUID | None = None,
     ) -> CallResult:
         if not self._api_key:
@@ -73,19 +77,30 @@ class ElevenLabsAgentsProvider(VoiceProvider):
         agent_id = self._agent_id()
         if not agent_id:
             raise RuntimeError("ElevenLabs Agents: no agent configured for this org.")
+        phone_number_id = self._phone_number_id()
+        if not phone_number_id:
+            raise RuntimeError("ElevenLabs Agents: ELEVENLABS_AGENTS_PHONE_NUMBER_ID is not set.")
 
-        metadata: dict[str, Any] = {"org_id": str(org_id)}
-        if campaign_target_id:
-            metadata["campaign_target_id"] = str(campaign_target_id)
+        # Dynamic variables: available to the agent/tools as {{org_id}} etc. and
+        # echoed back on the post-call webhook. All strings so every tool can
+        # reference them even when empty.
+        dynamic_variables: dict[str, Any] = {
+            "org_id": str(org_id),
+            "campaign_target_id": str(campaign_target_id) if campaign_target_id else "",
+            "customer_phone": to_e164,
+        }
 
         result = await el_client.initiate_outbound_call(
             api_key=self._api_key,
             agent_id=agent_id,
+            agent_phone_number_id=phone_number_id,
             to_e164=to_e164,
-            from_number=from_number,
-            metadata=metadata,
+            telephony=settings.elevenlabs_agents_telephony,
+            dynamic_variables=dynamic_variables,
         )
-        call_id = result.get("call_id") or result.get("id") or ""
+        # The ElevenLabs conversation_id is the key the post-call webhook and
+        # GET /convai/conversations/{id} use, so it is our call_id.
+        call_id = result.get("conversation_id") or result.get("call_sid") or ""
         return CallResult(call_id=str(call_id), provider=self.name, raw=result)
 
     async def end_call(self, call_id: str, org_id: UUID) -> str:
