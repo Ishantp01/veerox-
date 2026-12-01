@@ -73,8 +73,19 @@ class ElevenLabsAgentsProvider(VoiceProvider):
         """ElevenLabs-side ID of the number the agent dials from (org's, else platform default)."""
         return resolve_phone_number(self._org)[0]
 
+    def missing_configuration(self) -> list[str]:
+        """Human-readable list of what's missing before this org can place calls."""
+        missing: list[str] = []
+        if not self._api_key:
+            missing.append("API key")
+        if not self._agent_id():
+            missing.append("synced agent")
+        if not self._phone_number_id():
+            missing.append("calling number")
+        return missing
+
     def is_configured(self) -> bool:
-        return bool(self._api_key and self._agent_id() and self._phone_number_id())
+        return not self.missing_configuration()
 
     async def initiate_call(
         self,

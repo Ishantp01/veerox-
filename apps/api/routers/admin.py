@@ -110,6 +110,7 @@ from apps.api.deps import (
     owned_lead_user_ids,
     require_feature,
     verify_admin_or_session,
+    verify_platform_admin,
 )
 from apps.api.core.chat_threads import (
     get_or_create_whatsapp_conversation,
@@ -4574,7 +4575,10 @@ async def outbound_call(
 
     # Phase 7 — route through provider factory.
     # ELEVENLABS_AGENTS_ENABLED=false (default) → identical behaviour to before.
-    from apps.api.channels.voice.providers.factory import get_provider_for_org  # noqa: PLC0415
+    from apps.api.channels.voice.providers.factory import (  # noqa: PLC0415
+        VoiceProviderNotConfigured,
+        get_provider_for_org,
+    )
 
     provider_impl = get_provider_for_org(
         org_record,
@@ -4597,6 +4601,8 @@ async def outbound_call(
         raise HTTPException(status_code=502, detail="Outbound call failed") from exc
     except voice_capacity.CapacityReached as exc:
         raise HTTPException(status_code=503, detail="The voice server is at its call limit; try again shortly") from exc
+    except VoiceProviderNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
     except RuntimeError as exc:
         logger.warning("outbound_call_not_configured", to=payload.to_phone, error=str(exc))
         raise HTTPException(status_code=502, detail="Outbound call failed") from exc
@@ -4929,7 +4935,12 @@ async def sync_voice_agent(
     )
 
 
-@router.put("/settings/voice-provider", response_model=dict)
+@router.put(
+    "/settings/voice-provider",
+    response_model=dict,
+    # Pilot rule: only the platform operator switches an org's voice engine.
+    dependencies=[Depends(verify_platform_admin)],
+)
 async def set_voice_provider(
     body: OrgVoiceProviderIn,
     db: DbDep,
@@ -4937,9 +4948,7 @@ async def set_voice_provider(
     member_scope: MemberScopeDep,
     x_admin_token: str | None = Header(None),
 ) -> dict:
-    """Switch this org between openai_realtime and elevenlabs_agents."""
-    if member_scope is not None:
-        raise HTTPException(status_code=403, detail="Only org admins can change voice provider")
+    """Switch this org between openai_realtime and elevenlabs_agents (platform admin only)."""
     from apps.api.db.models.org import Org as _Org
 
     allowed = {"openai_realtime", "elevenlabs_agents"}
@@ -5028,7 +5037,12 @@ async def get_elevenlabs_number(
     return await _elevenlabs_number_settings(db, org)
 
 
-@router.put("/settings/elevenlabs-number", response_model=ElevenLabsNumberSettingsOut)
+@router.put(
+    "/settings/elevenlabs-number",
+    response_model=ElevenLabsNumberSettingsOut,
+    # Numbers live in the platform's ElevenLabs workspace: platform admin only.
+    dependencies=[Depends(verify_platform_admin)],
+)
 async def set_elevenlabs_number(
     body: ElevenLabsNumberIn,
     db: DbDep,
@@ -5038,12 +5052,11 @@ async def set_elevenlabs_number(
 ) -> ElevenLabsNumberSettingsOut:
     """Pick which imported ElevenLabs number this org's agent dials from and answers on.
 
-    Validates the number exists in the ElevenLabs workspace, refuses a number
-    another org already uses (inbound calls can only reach one agent), stores
-    its telephony type, and assigns the org's synced agent to it.
+    Platform admin only. Validates the number exists in the ElevenLabs
+    workspace, refuses a number another org already uses (inbound calls can
+    only reach one agent), stores its telephony type, and assigns the org's
+    synced agent to it.
     """
-    if member_scope is not None:
-        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
     from sqlalchemy import select as _select
 
     from apps.api.channels.voice.providers.elevenlabs import client as el_client

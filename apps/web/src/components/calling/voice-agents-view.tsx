@@ -16,6 +16,7 @@ import {
   useElevenLabsNumber,
   useSetElevenLabsNumber,
 } from "@/lib/hooks/useVoiceAgents";
+import { useAuth } from "@/lib/auth-context";
 import { useScripts } from "@/lib/hooks/useScripts";
 import type { VoiceAgent } from "@/lib/types";
 
@@ -186,7 +187,14 @@ function AgentCard({ agent }: { agent: VoiceAgent }) {
 // ---------------------------------------------------------------------------
 // Provider toggle
 // ---------------------------------------------------------------------------
-function ProviderToggle({ currentProvider }: { currentProvider: string }) {
+function ProviderToggle({
+  currentProvider,
+  canManage,
+}: {
+  currentProvider: string;
+  /** Platform admins only (backend enforces this too). */
+  canManage: boolean;
+}) {
   const setProvider = useSetVoiceProvider();
   const isElevenLabs = currentProvider === "elevenlabs_agents";
 
@@ -213,19 +221,29 @@ function ProviderToggle({ currentProvider }: { currentProvider: string }) {
               <Zap size={11} />
               {isElevenLabs ? "ElevenLabs Agents" : "OpenAI Realtime"}
             </span>
-            <Button
-              size="sm"
-              variant={isElevenLabs ? "danger" : "primary"}
-              onClick={() =>
-                setProvider.mutate(isElevenLabs ? "openai_realtime" : "elevenlabs_agents")
-              }
-              disabled={setProvider.isPending}
-            >
-              {setProvider.isPending ? <Spinner size={14} /> : null}
-              {isElevenLabs ? "Switch back to OpenAI" : "Enable ElevenLabs Agents"}
-            </Button>
+            {canManage ? (
+              <Button
+                size="sm"
+                variant={isElevenLabs ? "danger" : "primary"}
+                onClick={() =>
+                  setProvider.mutate(isElevenLabs ? "openai_realtime" : "elevenlabs_agents")
+                }
+                disabled={setProvider.isPending}
+              >
+                {setProvider.isPending ? <Spinner size={14} /> : null}
+                {isElevenLabs ? "Switch back to OpenAI" : "Enable ElevenLabs Agents"}
+              </Button>
+            ) : null}
           </div>
         </div>
+        {!canManage ? (
+          <p className="mt-2 text-xs text-slate-400">
+            Only the platform administrator can switch the voice pipeline.
+          </p>
+        ) : null}
+        {setProvider.error ? (
+          <p className="mt-2 text-sm text-red-500">{setProvider.error.message}</p>
+        ) : null}
       </CardHeader>
     </Card>
   );
@@ -240,7 +258,7 @@ const TELEPHONY_LABEL: Record<string, string> = {
   exotel: "Exotel",
 };
 
-function PhoneNumberCard() {
+function PhoneNumberCard({ canManage }: { canManage: boolean }) {
   const { data, isLoading } = useElevenLabsNumber();
   const setNumber = useSetElevenLabsNumber();
   const [pending, setPending] = useState<string | null>(null);
@@ -281,7 +299,15 @@ function PhoneNumberCard() {
         ) : (
           <>
             {data.error ? <p className="text-sm text-red-500">{data.error}</p> : null}
-            {numbers.length === 0 && !data.error ? (
+            {!canManage ? (
+              <p className="text-sm text-slate-600 dark:text-slate-300">
+                {(() => {
+                  const selected = numbers.find((n) => n.selected);
+                  if (selected) return `${selected.phone_number}${selected.label ? ` · ${selected.label}` : ""}`;
+                  return "No number assigned yet. Ask the platform administrator to assign one.";
+                })()}
+              </p>
+            ) : numbers.length === 0 && !data.error ? (
               <p className="text-sm text-slate-500">
                 No numbers found in your ElevenLabs workspace yet.
               </p>
@@ -405,6 +431,9 @@ function NewAgentForm({ onDone }: { onDone: () => void }) {
 // ---------------------------------------------------------------------------
 export function VoiceAgentsView() {
   const { data: agents = [], isLoading } = useVoiceAgents();
+  const { user } = useAuth();
+  // Provider switch + number assignment are platform-admin only (backend enforces it).
+  const canManage = !!user?.is_superuser;
   const [showNewForm, setShowNewForm] = useState(false);
 
   const orgProvider = agents[0]?.org_voice_provider ?? "openai_realtime";
@@ -433,9 +462,9 @@ export function VoiceAgentsView() {
         </Button>
       </div>
 
-      <ProviderToggle currentProvider={orgProvider} />
+      <ProviderToggle currentProvider={orgProvider} canManage={canManage} />
 
-      <PhoneNumberCard />
+      <PhoneNumberCard canManage={canManage} />
 
       {showNewForm && <NewAgentForm onDone={() => setShowNewForm(false)} />}
 

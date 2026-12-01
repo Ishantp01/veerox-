@@ -2,7 +2,11 @@
 
 The selection logic:
   1. If ELEVENLABS_AGENTS_ENABLED=false (global kill switch) → always OpenAI Realtime.
-  2. If Org.voice_agent_provider == "elevenlabs_agents" AND ElevenLabs is configured → ElevenLabs.
+  2. If Org.voice_agent_provider == "elevenlabs_agents":
+       configured → ElevenLabs;
+       misconfigured → a provider whose calls fail with VoiceProviderNotConfigured
+       (never a silent switch to OpenAI: the org chose ElevenLabs, and a quiet
+       fallback would hide a broken setup and run the wrong script/voice).
   3. Otherwise → OpenAI Realtime (the existing pipeline, unchanged).
 
 Callers (campaign_dialer, follow_up_dispatcher, admin.outbound_call) should
@@ -19,13 +23,42 @@ from uuid import UUID
 
 import structlog
 
-from apps.api.channels.voice.providers.base import VoiceProvider
+from apps.api.channels.voice.providers.base import CallResult, VoiceProvider
 from apps.api.channels.voice.providers.openai_provider import OpenAIRealtimeProvider
 from apps.api.config import settings
 from apps.api.core.org_credentials import PlivoCredentials, TwilioCredentials
 from apps.api.db.models.org import Org
 
 logger = structlog.get_logger(__name__)
+
+
+class VoiceProviderNotConfigured(RuntimeError):
+    """The org's chosen voice provider can't place calls (missing key/agent/number).
+
+    A RuntimeError so every existing caller's ``except (httpx.HTTPError,
+    RuntimeError)`` around ``initiate_call`` already handles it.
+    """
+
+
+class UnavailableProvider(VoiceProvider):
+    """Stands in for a selected-but-misconfigured provider: every call fails loudly."""
+
+    def __init__(self, provider_name: str, reason: str) -> None:
+        self._name = provider_name
+        self.reason = reason
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def is_configured(self) -> bool:
+        return False
+
+    async def initiate_call(self, *args: object, **kwargs: object) -> CallResult:
+        raise VoiceProviderNotConfigured(self.reason)
+
+    async def end_call(self, call_id: str, org_id: UUID) -> str:
+        return "failed"
 
 
 def get_provider_for_org(
@@ -38,8 +71,8 @@ def get_provider_for_org(
 ) -> VoiceProvider:
     """Return the right VoiceProvider for this org.
 
-    Falls back to OpenAI Realtime for every org until ElevenLabs Agents is
-    explicitly enabled both globally and per-org.
+    OpenAI Realtime for every org until ElevenLabs Agents is enabled both
+    globally and per-org; after that, ElevenLabs or a loud failure.
     """
     # Global kill switch — a single env var reverts everything.
     if not settings.elevenlabs_agents_enabled:
@@ -58,24 +91,31 @@ def get_provider_for_org(
             )
 
             el_provider = ElevenLabsAgentsProvider(org=org)
-            if el_provider.is_configured():
-                logger.info(
-                    "voice_provider_selected",
-                    provider="elevenlabs_agents",
-                    org_id=str(org.id) if org else None,
-                )
-                return el_provider
-            else:
-                logger.warning(
-                    "elevenlabs_agents_not_configured_falling_back",
-                    org_id=str(org.id) if org else None,
-                )
-        except Exception:  # noqa: BLE001 — a misconfigured ElevenLabs must never break existing calls
-            logger.warning(
+        except Exception:  # noqa: BLE001
+            logger.error(
                 "elevenlabs_agents_provider_load_failed",
                 org_id=str(org.id) if org else None,
                 exc_info=True,
             )
+            return UnavailableProvider("elevenlabs_agents", "ElevenLabs Agents failed to load")
+
+        missing = el_provider.missing_configuration()
+        if missing:
+            logger.error(
+                "elevenlabs_agents_not_configured",
+                org_id=str(org.id) if org else None,
+                missing=missing,
+            )
+            return UnavailableProvider(
+                "elevenlabs_agents",
+                "ElevenLabs Agents is selected but not set up: missing " + ", ".join(missing),
+            )
+        logger.info(
+            "voice_provider_selected",
+            provider="elevenlabs_agents",
+            org_id=str(org.id) if org else None,
+        )
+        return el_provider
 
     # Default: existing OpenAI Realtime pipeline — completely unchanged.
     return OpenAIRealtimeProvider(
