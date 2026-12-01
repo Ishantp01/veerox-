@@ -123,6 +123,53 @@ async def update_tool(api_key: str, tool_id: str, tool_config: dict[str, Any]) -
 
 
 # ---------------------------------------------------------------------------
+# Phone numbers (imported in the ElevenLabs dashboard: Twilio or SIP trunk)
+# ---------------------------------------------------------------------------
+
+
+def _normalise_phone_number(item: dict[str, Any]) -> dict[str, Any]:
+    assigned = item.get("assigned_agent") or {}
+    return {
+        "phone_number_id": item.get("phone_number_id") or "",
+        "phone_number": item.get("phone_number") or "",
+        "label": item.get("label") or "",
+        "provider": item.get("provider") or "",
+        "assigned_agent_id": assigned.get("agent_id"),
+    }
+
+
+async def list_phone_numbers(api_key: str) -> list[dict[str, Any]]:
+    """GET /v1/convai/phone-numbers — top-level JSON array. Returns normalised items."""
+    r = await _http.get(f"{_BASE}/convai/phone-numbers", headers=_headers(api_key))
+    r.raise_for_status()
+    data = r.json()
+    items = data if isinstance(data, list) else []
+    return [_normalise_phone_number(i) for i in items if isinstance(i, dict)]
+
+
+async def get_phone_number(api_key: str, phone_number_id: str) -> dict[str, Any] | None:
+    """GET /v1/convai/phone-numbers/{id}. Returns the normalised item, or None on 404."""
+    r = await _http.get(
+        f"{_BASE}/convai/phone-numbers/{phone_number_id}", headers=_headers(api_key)
+    )
+    if r.status_code in (404, 422):
+        return None
+    r.raise_for_status()
+    return _normalise_phone_number(r.json())
+
+
+async def assign_phone_number_agent(api_key: str, phone_number_id: str, agent_id: str) -> None:
+    """PATCH /v1/convai/phone-numbers/{id} {agent_id} — inbound calls to this number reach the agent."""
+    r = await _http.patch(
+        f"{_BASE}/convai/phone-numbers/{phone_number_id}",
+        headers=_headers(api_key),
+        content=json.dumps({"agent_id": agent_id}),
+    )
+    r.raise_for_status()
+    logger.info("elevenlabs_phone_number_assigned", phone_number_id=phone_number_id, agent_id=agent_id)
+
+
+# ---------------------------------------------------------------------------
 # Outbound call initiation
 # ---------------------------------------------------------------------------
 

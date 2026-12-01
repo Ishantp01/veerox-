@@ -210,6 +210,25 @@ class Org(Base):
     # routers/admin.py's openai-key endpoints only ever expose a masked
     # preview (core/crypto.py::mask_secret) plus a configured boolean.
     openai_api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # ElevenLabs Agents (channels/voice/providers/). Which engine runs this
+    # org's calls: "openai_realtime" (default, existing pipeline) or
+    # "elevenlabs_agents" — only honoured when ELEVENLABS_AGENTS_ENABLED=true
+    # (see providers/factory.py).
+    voice_agent_provider: Mapped[str] = mapped_column(
+        String(24), nullable=False, server_default="openai_realtime", default="openai_realtime"
+    )
+    # Org's own ElevenLabs key (Fernet-encrypted). NULL = platform key
+    # (settings.elevenlabs_agents_api_key).
+    elevenlabs_api_key_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # External agent_id of the org's default ElevenLabs agent, denormalised
+    # from voice_agents on sync (POST /admin/voice-agents/{id}/sync).
+    elevenlabs_agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # ElevenLabs' phone_number_id for the number this org's agent dials from
+    # and answers on (set via PUT /admin/settings/elevenlabs-number), and how
+    # that number is connected: "twilio" | "sip_trunk". NULL = platform
+    # default settings.elevenlabs_agents_phone_number_id / _telephony.
+    elevenlabs_phone_number_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    elevenlabs_telephony: Mapped[str | None] = mapped_column(String(16), nullable=True)
     # This org's own Plivo/Twilio/Meta WhatsApp channel credentials
     # (Fernet-encrypted secrets, see core/crypto.py), letting each client
     # bring its own provider account instead of dialing/sending through the

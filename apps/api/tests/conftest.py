@@ -211,9 +211,10 @@ async def _reset_shared_http_clients() -> AsyncGenerator[None, None]:
     """
     from apps.api.channels.email import brevo_client
     from apps.api.channels.voice import plivo_client, twilio_client
+    from apps.api.channels.voice.providers.elevenlabs import client as el_agents_client
     from apps.api.channels.whatsapp import client as wa_client
 
-    modules = [brevo_client, plivo_client, twilio_client, wa_client]
+    modules = [brevo_client, plivo_client, twilio_client, wa_client, el_agents_client]
     for mod in modules:
         mod._http = AsyncClient(timeout=10.0, verify=_SHARED_SSL_CONTEXT)
     yield

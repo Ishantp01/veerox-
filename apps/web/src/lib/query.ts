@@ -114,4 +114,5 @@ export const POLL = {
 export const voiceAgentQueryKeys = {
   voiceAgents: () => ["voice-agents"] as const,
   voiceProvider: () => ["settings", "voice-provider"] as const,
+  elevenLabsNumber: () => ["settings", "elevenlabs-number"] as const,
 };

@@ -22,6 +22,25 @@ from apps.api.core.crypto import decrypt_secret
 logger = structlog.get_logger(__name__)
 
 
+def resolve_api_key(org: Any) -> str | None:
+    """Org's own encrypted ElevenLabs key, else the platform key."""
+    encrypted = getattr(org, "elevenlabs_api_key_encrypted", None) if org is not None else None
+    if encrypted:
+        try:
+            return decrypt_secret(encrypted)
+        except Exception:  # noqa: BLE001
+            logger.warning("elevenlabs_agents_key_decrypt_failed", org_id=str(getattr(org, "id", "")))
+    return settings.elevenlabs_agents_api_key
+
+
+def resolve_phone_number(org: Any) -> tuple[str | None, str]:
+    """(ElevenLabs phone_number_id, telephony) for this org; platform default when unset."""
+    org_number = getattr(org, "elevenlabs_phone_number_id", None) if org is not None else None
+    if org_number:
+        return org_number, getattr(org, "elevenlabs_telephony", None) or "twilio"
+    return settings.elevenlabs_agents_phone_number_id, settings.elevenlabs_agents_telephony
+
+
 class ElevenLabsAgentsProvider(VoiceProvider):
     """Routes calls through ElevenLabs' own telephony + AI pipeline.
 
@@ -34,22 +53,10 @@ class ElevenLabsAgentsProvider(VoiceProvider):
         self._api_key = self._resolve_api_key()
 
     def _resolve_api_key(self) -> str | None:
-        # Per-org encrypted key takes priority over the platform key.
-        encrypted = getattr(self._org, "elevenlabs_api_key_encrypted", None) if self._org else None
-        if encrypted:
-            try:
-                return decrypt_secret(encrypted)
-            except Exception:  # noqa: BLE001
-                logger.warning("elevenlabs_agents_key_decrypt_failed", org_id=str(self._org.id))
-        return settings.elevenlabs_agents_api_key
+        return resolve_api_key(self._org)
 
     def _agent_id(self) -> str | None:
-        """The external ElevenLabs agent_id stored on the org's VoiceAgent row.
-
-        In Phase 2 this will read from the ``voice_agents`` DB table.
-        For now it checks ``Org.elevenlabs_agent_id`` (added in Phase 2 migration)
-        with a safe getattr so this is importable before the migration runs.
-        """
+        """External agent_id of the org's default agent (Org.elevenlabs_agent_id, set on sync)."""
         return getattr(self._org, "elevenlabs_agent_id", None) if self._org else None
 
     @property
@@ -57,8 +64,8 @@ class ElevenLabsAgentsProvider(VoiceProvider):
         return "elevenlabs_agents"
 
     def _phone_number_id(self) -> str | None:
-        """ElevenLabs-side ID of the number the agent dials from (platform default for now)."""
-        return settings.elevenlabs_agents_phone_number_id
+        """ElevenLabs-side ID of the number the agent dials from (org's, else platform default)."""
+        return resolve_phone_number(self._org)[0]
 
     def is_configured(self) -> bool:
         return bool(self._api_key and self._agent_id() and self._phone_number_id())
@@ -79,7 +86,7 @@ class ElevenLabsAgentsProvider(VoiceProvider):
             raise RuntimeError("ElevenLabs Agents: no agent configured for this org.")
         phone_number_id = self._phone_number_id()
         if not phone_number_id:
-            raise RuntimeError("ElevenLabs Agents: ELEVENLABS_AGENTS_PHONE_NUMBER_ID is not set.")
+            raise RuntimeError("ElevenLabs Agents: no ElevenLabs phone number configured for this org.")
 
         # Dynamic variables: available to the agent/tools as {{org_id}} etc. and
         # echoed back on the post-call webhook. All strings so every tool can
@@ -95,7 +102,7 @@ class ElevenLabsAgentsProvider(VoiceProvider):
             agent_id=agent_id,
             agent_phone_number_id=phone_number_id,
             to_e164=to_e164,
-            telephony=settings.elevenlabs_agents_telephony,
+            telephony=resolve_phone_number(self._org)[1],  # type: ignore[arg-type]
             dynamic_variables=dynamic_variables,
         )
         # The ElevenLabs conversation_id is the key the post-call webhook and

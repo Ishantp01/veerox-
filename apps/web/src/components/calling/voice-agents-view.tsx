@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { Bot, RefreshCw, Plus, CheckCircle2, AlertCircle, Clock, Zap } from "lucide-react";
+import { Bot, RefreshCw, Plus, CheckCircle2, AlertCircle, Clock, Zap, Phone } from "lucide-react";
 
 import { Button } from "@/components/ui/button";
 import { Input, Label, Textarea } from "@/components/ui/input";
@@ -13,6 +13,8 @@ import {
   useUpdateVoiceAgent,
   useSyncVoiceAgent,
   useSetVoiceProvider,
+  useElevenLabsNumber,
+  useSetElevenLabsNumber,
 } from "@/lib/hooks/useVoiceAgents";
 import { useScripts } from "@/lib/hooks/useScripts";
 import type { VoiceAgent } from "@/lib/types";
@@ -95,7 +97,7 @@ function AgentCard({ agent }: { agent: VoiceAgent }) {
               disabled={syncAgent.isPending}
             >
               {syncAgent.isPending ? (
-                <Spinner size="sm" />
+                <Spinner size={14} />
               ) : (
                 <RefreshCw size={13} />
               )}
@@ -171,7 +173,7 @@ function AgentCard({ agent }: { agent: VoiceAgent }) {
               Cancel
             </Button>
             <Button size="sm" onClick={handleSave} disabled={updateAgent.isPending}>
-              {updateAgent.isPending ? <Spinner size="sm" /> : null}
+              {updateAgent.isPending ? <Spinner size={14} /> : null}
               Save changes
             </Button>
           </div>
@@ -219,12 +221,118 @@ function ProviderToggle({ currentProvider }: { currentProvider: string }) {
               }
               disabled={setProvider.isPending}
             >
-              {setProvider.isPending ? <Spinner size="sm" /> : null}
+              {setProvider.isPending ? <Spinner size={14} /> : null}
               {isElevenLabs ? "Switch back to OpenAI" : "Enable ElevenLabs Agents"}
             </Button>
           </div>
         </div>
       </CardHeader>
+    </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Calling number (ElevenLabs phone number the agent dials from / answers on)
+// ---------------------------------------------------------------------------
+const TELEPHONY_LABEL: Record<string, string> = {
+  twilio: "Twilio",
+  sip_trunk: "SIP trunk",
+  exotel: "Exotel",
+};
+
+function PhoneNumberCard() {
+  const { data, isLoading } = useElevenLabsNumber();
+  const setNumber = useSetElevenLabsNumber();
+  const [pending, setPending] = useState<string | null>(null);
+
+  const numbers = data?.numbers ?? [];
+  const current = data?.phone_number_id ?? "";
+  const selectValue = pending ?? current;
+  const usingPlatformDefault = !current && !!data?.platform_default_phone_number_id;
+
+  function handleSave() {
+    setNumber.mutate(selectValue || null, { onSuccess: () => setPending(null) });
+  }
+
+  return (
+    <Card>
+      <CardHeader>
+        <div className="flex items-center gap-2.5">
+          <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-purple-50 dark:bg-purple-900/20">
+            <Phone size={18} className="text-purple-500" />
+          </div>
+          <div>
+            <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">Calling number</p>
+            <p className="mt-0.5 text-xs text-slate-500">
+              The number your agent calls from and answers on. Import it first in the ElevenLabs
+              dashboard (Phone Numbers), via Twilio or SIP trunk.
+            </p>
+          </div>
+        </div>
+      </CardHeader>
+      <CardContent className="flex flex-col gap-3">
+        {isLoading ? (
+          <Spinner size={14} />
+        ) : !data?.configured ? (
+          <p className="text-sm text-amber-600 dark:text-amber-400">
+            No ElevenLabs API key is configured. Set <code>ELEVENLABS_AGENTS_API_KEY</code> on the
+            server.
+          </p>
+        ) : (
+          <>
+            {data.error ? <p className="text-sm text-red-500">{data.error}</p> : null}
+            {numbers.length === 0 && !data.error ? (
+              <p className="text-sm text-slate-500">
+                No numbers found in your ElevenLabs workspace yet.
+              </p>
+            ) : (
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+                <div className="flex flex-1 flex-col gap-1.5">
+                  <Label htmlFor="el-number">Number</Label>
+                  <select
+                    id="el-number"
+                    value={selectValue}
+                    onChange={(e) => setPending(e.target.value)}
+                    className="w-full rounded-md border border-slate-300 bg-white px-3 py-2 text-sm text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-100"
+                  >
+                    <option value="">
+                      {data.platform_default_phone_number_id
+                        ? "— Platform default number —"
+                        : "— Not selected —"}
+                    </option>
+                    {numbers.map((n) => (
+                      <option
+                        key={n.phone_number_id}
+                        value={n.phone_number_id}
+                        disabled={n.provider !== "twilio" && n.provider !== "sip_trunk"}
+                      >
+                        {n.phone_number}
+                        {n.label ? ` · ${n.label}` : ""} ({TELEPHONY_LABEL[n.provider] ?? n.provider})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <Button
+                  size="sm"
+                  onClick={handleSave}
+                  disabled={setNumber.isPending || selectValue === current}
+                >
+                  {setNumber.isPending ? <Spinner size={14} /> : null}
+                  Save number
+                </Button>
+              </div>
+            )}
+            {usingPlatformDefault ? (
+              <p className="text-xs text-slate-500">
+                Using the platform default number. Pick one to give this org its own.
+              </p>
+            ) : null}
+            {setNumber.error ? (
+              <p className="text-sm text-red-500">{setNumber.error.message}</p>
+            ) : null}
+          </>
+        )}
+      </CardContent>
     </Card>
   );
 }
@@ -283,11 +391,11 @@ function NewAgentForm({ onDone }: { onDone: () => void }) {
             Cancel
           </Button>
           <Button size="sm" onClick={handleCreate} disabled={createAgent.isPending || !name.trim()}>
-            {createAgent.isPending ? <Spinner size="sm" /> : null}
+            {createAgent.isPending ? <Spinner size={14} /> : null}
             Create agent
           </Button>
         </div>
-      </CardBody>
+      </CardContent>
     </Card>
   );
 }
@@ -327,6 +435,8 @@ export function VoiceAgentsView() {
 
       <ProviderToggle currentProvider={orgProvider} />
 
+      <PhoneNumberCard />
+
       {showNewForm && <NewAgentForm onDone={() => setShowNewForm(false)} />}
 
       {agents.length === 0 && !showNewForm ? (
@@ -349,7 +459,8 @@ export function VoiceAgentsView() {
       )}
 
       <div className="rounded-lg border border-blue-100 bg-blue-50 p-4 text-sm text-blue-700 dark:border-blue-900/40 dark:bg-blue-900/10 dark:text-blue-300">
-        <strong>How to test:</strong> Create an agent → attach a voice script → click{" "}
+        <strong>How to test:</strong> Import a number in the ElevenLabs dashboard → pick it under{" "}
+        <em>Calling number</em> → create an agent → attach a voice script → click{" "}
         <em>Sync to ElevenLabs</em> → enable ElevenLabs Agents above → place a call from the Dial
         page. Make sure <code>ELEVENLABS_AGENTS_ENABLED=true</code> is set on Render.
       </div>

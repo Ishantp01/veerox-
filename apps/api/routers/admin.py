@@ -4695,7 +4695,7 @@ async def list_voice_agents(
     from apps.api.db.models.org import Org as _Org
 
     org_record = await db.get(_Org, org)
-    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime") if org_record else "openai_realtime"
+    org_provider = org_record.voice_agent_provider if org_record else "openai_realtime"
 
     try:
         from apps.api.db.models.voice_agent import VoiceAgent  # added in Phase 2 migration
@@ -4739,7 +4739,7 @@ async def create_voice_agent(
     from apps.api.db.models.org import Org as _Org
 
     org_record = await db.get(_Org, org)
-    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime") if org_record else "openai_realtime"
+    org_provider = org_record.voice_agent_provider if org_record else "openai_realtime"
 
     agent = VoiceAgent(
         org_id=org,
@@ -4805,7 +4805,7 @@ async def update_voice_agent(
     await db.refresh(agent)
 
     org_record = await db.get(_Org, org)
-    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime") if org_record else "openai_realtime"
+    org_provider = org_record.voice_agent_provider if org_record else "openai_realtime"
 
     return VoiceAgentOut(
         id=str(agent.id),
@@ -4836,8 +4836,11 @@ async def sync_voice_agent(
         raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
     from datetime import UTC, datetime
 
+    from apps.api.channels.voice.providers.elevenlabs import client as el_client
     from apps.api.channels.voice.providers.elevenlabs.agent_manager import sync_agent
-    from apps.api.core.crypto import decrypt_secret
+    from apps.api.channels.voice.providers.elevenlabs.provider import (
+        resolve_api_key as resolve_elevenlabs_api_key,
+    )
     from apps.api.db.models.org import Org as _Org
     from apps.api.db.models.script import Script
     from apps.api.db.models.voice_agent import VoiceAgent
@@ -4850,16 +4853,7 @@ async def sync_voice_agent(
     if org_record is None:
         raise HTTPException(status_code=404, detail="Org not found")
 
-    # Resolve API key: per-org key takes priority over platform key.
-    api_key: str | None = None
-    encrypted = getattr(org_record, "elevenlabs_api_key_encrypted", None)
-    if encrypted:
-        try:
-            api_key = decrypt_secret(encrypted)
-        except Exception:  # noqa: BLE001
-            pass
-    if not api_key:
-        api_key = settings.elevenlabs_agents_api_key
+    api_key = resolve_elevenlabs_api_key(org_record)
     if not api_key:
         raise HTTPException(status_code=503, detail="ElevenLabs API key not configured")
 
@@ -4893,13 +4887,26 @@ async def sync_voice_agent(
     agent.last_synced_at = datetime.now(UTC)
 
     # Keep Org.elevenlabs_agent_id up to date (shortcut for the provider).
-    if hasattr(org_record, "elevenlabs_agent_id"):
-        org_record.elevenlabs_agent_id = external_id
+    org_record.elevenlabs_agent_id = external_id
 
     await db.commit()
     await db.refresh(agent)
 
-    org_provider = getattr(org_record, "voice_agent_provider", "openai_realtime")
+    # Point the org's ElevenLabs number at this agent so inbound calls reach it.
+    # Best-effort: the sync itself already succeeded.
+    if org_record.elevenlabs_phone_number_id:
+        try:
+            await el_client.assign_phone_number_agent(
+                api_key, org_record.elevenlabs_phone_number_id, external_id
+            )
+        except httpx.HTTPError:
+            logger.warning(
+                "elevenlabs_phone_number_assign_failed",
+                org_id=str(org),
+                phone_number_id=org_record.elevenlabs_phone_number_id,
+            )
+
+    org_provider = org_record.voice_agent_provider
     return VoiceAgentOut(
         id=str(agent.id),
         name=agent.name,
@@ -4936,7 +4943,156 @@ async def set_voice_provider(
     record = await db.get(_Org, org)
     if record is None:
         raise HTTPException(status_code=404, detail="Org not found")
-    if hasattr(record, "voice_agent_provider"):
-        record.voice_agent_provider = body.voice_agent_provider
+    record.voice_agent_provider = body.voice_agent_provider
     await db.commit()
     return {"voice_agent_provider": body.voice_agent_provider}
+
+
+class ElevenLabsPhoneNumberOut(BaseModel):
+    phone_number_id: str
+    phone_number: str
+    label: str
+    provider: str  # "twilio" | "sip_trunk" | "exotel"
+    assigned_agent_id: str | None
+    selected: bool
+
+
+class ElevenLabsNumberSettingsOut(BaseModel):
+    configured: bool  # an ElevenLabs API key is available for this org
+    phone_number_id: str | None  # the org's own selection (NULL = platform default, if any)
+    telephony: str | None
+    platform_default_phone_number_id: str | None
+    numbers: list[ElevenLabsPhoneNumberOut]
+    error: str | None = None
+
+
+class ElevenLabsNumberIn(BaseModel):
+    phone_number_id: str | None  # None clears the org's selection
+
+
+# Telephony types ElevenLabs can place outbound agent calls through.
+_ELEVENLABS_OUTBOUND_TELEPHONY = {"twilio", "sip_trunk"}
+
+
+async def _elevenlabs_number_settings(db: AsyncSession, org: UUID) -> ElevenLabsNumberSettingsOut:
+    from apps.api.channels.voice.providers.elevenlabs import client as el_client
+    from apps.api.channels.voice.providers.elevenlabs.provider import (
+        resolve_api_key as resolve_elevenlabs_api_key,
+    )
+    from apps.api.db.models.org import Org as _Org
+
+    record = await db.get(_Org, org)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Org not found")
+    selected_id = record.elevenlabs_phone_number_id
+    out = ElevenLabsNumberSettingsOut(
+        configured=False,
+        phone_number_id=selected_id,
+        telephony=record.elevenlabs_telephony,
+        platform_default_phone_number_id=settings.elevenlabs_agents_phone_number_id,
+        numbers=[],
+    )
+    api_key = resolve_elevenlabs_api_key(record)
+    if not api_key:
+        return out
+    out.configured = True
+    try:
+        numbers = await el_client.list_phone_numbers(api_key)
+    except httpx.HTTPError as exc:
+        logger.warning("elevenlabs_list_phone_numbers_failed", org_id=str(org), error_type=type(exc).__name__)
+        out.error = "Could not load numbers from ElevenLabs"
+        return out
+    effective_id = selected_id or settings.elevenlabs_agents_phone_number_id
+    out.numbers = [
+        ElevenLabsPhoneNumberOut(**n, selected=n["phone_number_id"] == effective_id) for n in numbers
+    ]
+    return out
+
+
+@router.get("/settings/elevenlabs-number", response_model=ElevenLabsNumberSettingsOut)
+async def get_elevenlabs_number(
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> ElevenLabsNumberSettingsOut:
+    """The org's ElevenLabs number plus every number imported in the ElevenLabs workspace."""
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    return await _elevenlabs_number_settings(db, org)
+
+
+@router.put("/settings/elevenlabs-number", response_model=ElevenLabsNumberSettingsOut)
+async def set_elevenlabs_number(
+    body: ElevenLabsNumberIn,
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> ElevenLabsNumberSettingsOut:
+    """Pick which imported ElevenLabs number this org's agent dials from and answers on.
+
+    Validates the number exists in the ElevenLabs workspace, refuses a number
+    another org already uses (inbound calls can only reach one agent), stores
+    its telephony type, and assigns the org's synced agent to it.
+    """
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    from sqlalchemy import select as _select
+
+    from apps.api.channels.voice.providers.elevenlabs import client as el_client
+    from apps.api.channels.voice.providers.elevenlabs.provider import (
+        resolve_api_key as resolve_elevenlabs_api_key,
+    )
+    from apps.api.db.models.org import Org as _Org
+
+    record = await db.get(_Org, org)
+    if record is None:
+        raise HTTPException(status_code=404, detail="Org not found")
+
+    phone_number_id = (body.phone_number_id or "").strip() or None
+    if phone_number_id is None:
+        record.elevenlabs_phone_number_id = None
+        record.elevenlabs_telephony = None
+        await db.commit()
+        return await _elevenlabs_number_settings(db, org)
+
+    api_key = resolve_elevenlabs_api_key(record)
+    if not api_key:
+        raise HTTPException(status_code=503, detail="ElevenLabs API key not configured")
+
+    clash = (
+        await db.execute(
+            _select(_Org.id).where(_Org.elevenlabs_phone_number_id == phone_number_id, _Org.id != org).limit(1)
+        )
+    ).scalar_one_or_none()
+    if clash is not None:
+        raise HTTPException(status_code=409, detail="This number is already used by another organization")
+
+    try:
+        number = await el_client.get_phone_number(api_key, phone_number_id)
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=502, detail="Could not reach ElevenLabs") from exc
+    if number is None:
+        raise HTTPException(status_code=404, detail="Number not found in the ElevenLabs workspace")
+    if number["provider"] not in _ELEVENLABS_OUTBOUND_TELEPHONY:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Numbers connected via {number['provider'] or 'unknown'} are not supported; use Twilio or SIP trunk",
+        )
+
+    record.elevenlabs_phone_number_id = phone_number_id
+    record.elevenlabs_telephony = number["provider"]
+    await db.commit()
+
+    if record.elevenlabs_agent_id and number["assigned_agent_id"] != record.elevenlabs_agent_id:
+        try:
+            await el_client.assign_phone_number_agent(api_key, phone_number_id, record.elevenlabs_agent_id)
+        except httpx.HTTPError as exc:
+            logger.warning("elevenlabs_phone_number_assign_failed", org_id=str(org), phone_number_id=phone_number_id)
+            raise HTTPException(
+                status_code=502,
+                detail="Number saved, but assigning the agent in ElevenLabs failed; sync the agent to retry",
+            ) from exc
+
+    return await _elevenlabs_number_settings(db, org)

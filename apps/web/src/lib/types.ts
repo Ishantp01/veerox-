@@ -974,3 +974,25 @@ export interface VoiceAgentUpdateInput {
   script_id?: string;
   status?: string;
 }
+
+/** One number imported into the ElevenLabs workspace (GET /admin/settings/elevenlabs-number). */
+export interface ElevenLabsPhoneNumber {
+  phone_number_id: string;
+  phone_number: string;
+  label: string;
+  /** "twilio" | "sip_trunk" | "exotel" — only twilio and sip_trunk can be selected */
+  provider: string;
+  assigned_agent_id: string | null;
+  selected: boolean;
+}
+
+export interface ElevenLabsNumberSettings {
+  /** An ElevenLabs API key is available for this org */
+  configured: boolean;
+  /** The org's own selection; null = platform default (if any) */
+  phone_number_id: string | null;
+  telephony: string | null;
+  platform_default_phone_number_id: string | null;
+  numbers: ElevenLabsPhoneNumber[];
+  error: string | null;
+}

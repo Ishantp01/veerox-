@@ -10,7 +10,12 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { apiFetch } from "@/lib/api";
 import { voiceAgentQueryKeys } from "@/lib/query";
-import type { VoiceAgent, VoiceAgentCreateInput, VoiceAgentUpdateInput } from "@/lib/types";
+import type {
+  ElevenLabsNumberSettings,
+  VoiceAgent,
+  VoiceAgentCreateInput,
+  VoiceAgentUpdateInput,
+} from "@/lib/types";
 
 // ---------------------------------------------------------------------------
 // Queries
@@ -77,5 +82,26 @@ export function useSetVoiceProvider() {
       qc.invalidateQueries({ queryKey: voiceAgentQueryKeys.voiceAgents() });
       qc.invalidateQueries({ queryKey: voiceAgentQueryKeys.voiceProvider() });
     },
+  });
+}
+
+/** GET /admin/settings/elevenlabs-number — org's number + numbers in the ElevenLabs workspace */
+export function useElevenLabsNumber() {
+  return useQuery<ElevenLabsNumberSettings>({
+    queryKey: voiceAgentQueryKeys.elevenLabsNumber(),
+    queryFn: () => apiFetch<ElevenLabsNumberSettings>("/admin/settings/elevenlabs-number"),
+  });
+}
+
+/** PUT /admin/settings/elevenlabs-number — pick (or clear with null) the org's number */
+export function useSetElevenLabsNumber() {
+  const qc = useQueryClient();
+  return useMutation<ElevenLabsNumberSettings, Error, string | null>({
+    mutationFn: (phone_number_id) =>
+      apiFetch<ElevenLabsNumberSettings>("/admin/settings/elevenlabs-number", {
+        method: "PUT",
+        body: JSON.stringify({ phone_number_id }),
+      }),
+    onSuccess: (data) => qc.setQueryData(voiceAgentQueryKeys.elevenLabsNumber(), data),
   });
 }

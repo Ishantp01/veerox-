@@ -43,6 +43,11 @@ class Conversation(Base):
     # gives us in the recording callback (see channels/voice/webhook.py).
     recording_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     recording_duration_secs: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # ElevenLabs Agents calls: which engine ran the call and ElevenLabs'
+    # conversation_id (dedup key for the post-call webhook). NULL for the
+    # existing OpenAI Realtime pipeline.
+    voice_agent_provider: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    external_conversation_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     # AI-generated summary of the transcript — generated on demand via
     # POST /admin/conversations/{id}/summarize (routers/admin.py), not
     # automatically, since not every conversation needs one.
