@@ -202,3 +202,13 @@ async def test_get_explains_rejected_key(client: AsyncClient, db_session: AsyncS
     assert r.status_code == 200
     assert "HTTP 401" in r.json()["error"]
     assert "ELEVENLABS_AGENTS_API_KEY" in r.json()["error"]
+
+
+@respx.mock
+async def test_get_shows_elevenlabs_reason(client: AsyncClient, db_session: AsyncSession) -> None:
+    await _seed_org(db_session)
+    respx.get(f"{BASE}/convai/phone-numbers").mock(
+        return_value=httpx.Response(400, json={"detail": {"status": "x", "message": "Workspace is in EU residency"}})
+    )
+    r = await client.get("/admin/settings/elevenlabs-number", headers=ADMIN_HEADERS)
+    assert r.json()["error"] == "ElevenLabs returned HTTP 400 while loading numbers: Workspace is in EU residency."
