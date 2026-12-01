@@ -5085,6 +5085,18 @@ class ElevenLabsNumberIn(BaseModel):
 _ELEVENLABS_OUTBOUND_TELEPHONY = {"twilio", "sip_trunk"}
 
 
+def _elevenlabs_error_message(exc: httpx.HTTPError, status: int | None) -> str:
+    """Actionable text for the dashboard instead of a bare 'could not load'."""
+    if status in (401, 403):
+        return (
+            f"ElevenLabs rejected the API key (HTTP {status}). Check ELEVENLABS_AGENTS_API_KEY on the "
+            "server: it must be a valid key with ElevenLabs Agents access, without quotes or spaces."
+        )
+    if status is not None:
+        return f"ElevenLabs returned HTTP {status} while loading numbers."
+    return f"Could not reach ElevenLabs ({type(exc).__name__})."
+
+
 async def _elevenlabs_number_settings(db: AsyncSession, org: UUID) -> ElevenLabsNumberSettingsOut:
     from apps.api.channels.voice.providers.elevenlabs import client as el_client
     from apps.api.channels.voice.providers.elevenlabs.provider import (
@@ -5110,8 +5122,14 @@ async def _elevenlabs_number_settings(db: AsyncSession, org: UUID) -> ElevenLabs
     try:
         numbers = await el_client.list_phone_numbers(api_key)
     except httpx.HTTPError as exc:
-        logger.warning("elevenlabs_list_phone_numbers_failed", org_id=str(org), error_type=type(exc).__name__)
-        out.error = "Could not load numbers from ElevenLabs"
+        status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+        logger.warning(
+            "elevenlabs_list_phone_numbers_failed",
+            org_id=str(org),
+            error_type=type(exc).__name__,
+            status=status,
+        )
+        out.error = _elevenlabs_error_message(exc, status)
         return out
     effective_id = selected_id or settings.elevenlabs_agents_phone_number_id
     out.numbers = [

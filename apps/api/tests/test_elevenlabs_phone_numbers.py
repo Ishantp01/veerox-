@@ -192,3 +192,13 @@ async def test_voice_provider_switch_now_persists(client: AsyncClient, db_sessio
     org = await db_session.get(Org, ORG_ID)
     await db_session.refresh(org)
     assert org.voice_agent_provider == "elevenlabs_agents"
+
+
+@respx.mock
+async def test_get_explains_rejected_key(client: AsyncClient, db_session: AsyncSession) -> None:
+    await _seed_org(db_session)
+    respx.get(f"{BASE}/convai/phone-numbers").mock(return_value=httpx.Response(401, json={}))
+    r = await client.get("/admin/settings/elevenlabs-number", headers=ADMIN_HEADERS)
+    assert r.status_code == 200
+    assert "HTTP 401" in r.json()["error"]
+    assert "ELEVENLABS_AGENTS_API_KEY" in r.json()["error"]
