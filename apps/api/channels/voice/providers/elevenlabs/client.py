@@ -111,6 +111,26 @@ async def create_tool(api_key: str, tool_config: dict[str, Any]) -> str:
     return tool_id
 
 
+async def list_tools(api_key: str, search: str | None = None) -> list[dict[str, Any]]:
+    """GET /v1/convai/tools — every workspace tool (follows next_cursor pages)."""
+    tools: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(50):  # hard stop: 50 pages x 100 tools
+        params: dict[str, Any] = {"page_size": 100}
+        if search:
+            params["search"] = search
+        if cursor:
+            params["cursor"] = cursor
+        r = await _http.get(f"{_BASE}/convai/tools", headers=_headers(api_key), params=params)
+        r.raise_for_status()
+        data: dict[str, Any] = r.json()
+        tools.extend(t for t in data.get("tools") or [] if isinstance(t, dict))
+        cursor = data.get("next_cursor")
+        if not data.get("has_more") or not cursor:
+            break
+    return tools
+
+
 async def update_tool(api_key: str, tool_id: str, tool_config: dict[str, Any]) -> None:
     """PATCH /v1/convai/tools/{tool_id} — replace a tool's config."""
     r = await _http.patch(
@@ -166,7 +186,9 @@ async def assign_phone_number_agent(api_key: str, phone_number_id: str, agent_id
         content=json.dumps({"agent_id": agent_id}),
     )
     r.raise_for_status()
-    logger.info("elevenlabs_phone_number_assigned", phone_number_id=phone_number_id, agent_id=agent_id)
+    logger.info(
+        "elevenlabs_phone_number_assigned", phone_number_id=phone_number_id, agent_id=agent_id
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -278,9 +300,7 @@ def verify_webhook_signature(
     if not secret or not signature_header:
         return False
     try:
-        parts = dict(
-            p.split("=", 1) for p in signature_header.split(",") if "=" in p
-        )
+        parts = dict(p.split("=", 1) for p in signature_header.split(",") if "=" in p)
         timestamp = parts.get("t", "").strip()
         sent = parts.get("v0", "").strip()
         if not timestamp or not sent:

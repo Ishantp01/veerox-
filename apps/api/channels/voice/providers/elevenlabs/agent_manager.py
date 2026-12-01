@@ -4,22 +4,37 @@ Veerox is the authoritative store. When an org's voice script changes, call
 ``sync_agent`` to push the new version to ElevenLabs and record the external
 agent_id on the ``VoiceAgent`` row.
 
+Tools are workspace-level ElevenLabs resources attached to agents by ID
+(``conversation_config.agent.prompt.tool_ids``). Their config is the same for
+every org (tenant context arrives through dynamic variables, see
+``tool_registry.py``), so ``upsert_tools`` keeps one set per ElevenLabs
+workspace, matched by name + our webhook URL, and updates it in place.
+
 See ELEVENLABS_AGENTS_INTEGRATION.md for rollback instructions.
 """
 
 from __future__ import annotations
 
 from typing import Any
-from uuid import UUID
 
 import structlog
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.channels.voice.providers.elevenlabs import client as el_client
-from apps.api.channels.voice.providers.elevenlabs.tool_registry import DYNAMIC_VARIABLE_PLACEHOLDERS
-from apps.api.db.session import AsyncSessionLocal
+from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
+    DYNAMIC_VARIABLE_PLACEHOLDERS,
+    build_tool_configs,
+)
 
 logger = structlog.get_logger(__name__)
+
+# Built-in system tool: lets the agent hang up (there is no hang-up API).
+# Blank description = ElevenLabs' default end-call prompt.
+END_CALL_BUILT_IN_TOOL: dict[str, Any] = {
+    "type": "system",
+    "name": "end_call",
+    "description": "",
+    "params": {"system_tool_type": "end_call"},
+}
 
 
 def _build_agent_payload(
@@ -28,47 +43,24 @@ def _build_agent_payload(
     first_message: str | None,
     voice_id: str | None,
     language: str = "hi",
-    tool_webhook_base_url: str | None = None,
+    tool_ids: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Build the ElevenLabs agent creation/update payload.
+    """Build the ElevenLabs agent create/update payload.
 
-    Tool webhook URLs point at Veerox's own ``/webhooks/elevenlabs/tools/*``
-    endpoints so ElevenLabs calls back to run business actions.
-
-    NOTE: payload field names must be verified against the live ElevenLabs
-    Agents API before trusting in production — this is built from the
-    documented schema at https://elevenlabs.io/docs/api-reference/agents.
+    Field paths verified against POST /v1/convai/agents/create (2026-12-01).
     """
-    tools: list[dict[str, Any]] = []
-    if tool_webhook_base_url:
-        base = tool_webhook_base_url.rstrip("/")
-        tool_definitions = [
-            ("capture_lead", "Capture a prospect's contact information and intent."),
-            ("qualify_lead", "Record campaign call qualification verdict."),
-            ("lookup_customer", "Look up an existing customer by phone number."),
-            ("mark_not_interested", "Mark lead as not interested and cancel follow-ups."),
-            ("book_appointment", "Book an appointment for a requested date and time."),
-            ("request_callback", "Record a time to call the customer back."),
-            ("send_whatsapp_message", "Send a WhatsApp message to the customer."),
-            ("send_whatsapp_template", "Send an approved WhatsApp template."),
-            ("send_whatsapp_file", "Send a media file via WhatsApp."),
-            ("send_whatsapp_details", "Send product or pricing details via WhatsApp."),
-            ("transfer_to_human", "Escalate to a human operator."),
-        ]
-        for tool_name, description in tool_definitions:
-            tools.append({
-                "type": "webhook",
-                "name": tool_name,
-                "description": description,
-                "url": f"{base}/{tool_name.replace('_', '-')}",
-                "method": "POST",
-            })
+    prompt: dict[str, Any] = {
+        "prompt": system_prompt,
+        "built_in_tools": {"end_call": dict(END_CALL_BUILT_IN_TOOL)},
+    }
+    if tool_ids is not None:
+        prompt["tool_ids"] = list(tool_ids)
 
     payload: dict[str, Any] = {
         "name": name,
         "conversation_config": {
             "agent": {
-                "prompt": {"prompt": system_prompt},
+                "prompt": prompt,
                 "language": language,
                 # Defaults for our per-call variables so inbound calls (no
                 # initiation data) still resolve every {{var}} tools reference.
@@ -82,10 +74,47 @@ def _build_agent_payload(
         payload["conversation_config"]["agent"]["first_message"] = first_message
     if voice_id:
         payload["conversation_config"]["tts"] = {"voice_id": voice_id}
-    if tools:
-        payload["conversation_config"]["agent"]["tools"] = tools
-
     return payload
+
+
+def _tool_name_and_url(tool: dict[str, Any]) -> tuple[str, str]:
+    config = tool.get("tool_config") or {}
+    return config.get("name") or "", (config.get("api_schema") or {}).get("url") or ""
+
+
+async def upsert_tools(
+    api_key: str,
+    tool_webhook_base_url: str,
+    request_headers: dict[str, Any] | None = None,
+) -> list[str]:
+    """Create or update Veerox's webhook tools in the key's workspace. Returns tool IDs.
+
+    A workspace tool is "ours" when its name matches and its URL is the one we
+    would generate — so unrelated tools that share a name are never touched.
+    """
+    configs = build_tool_configs(tool_webhook_base_url, request_headers=request_headers)
+    wanted_urls = {c["name"]: c["api_schema"]["url"] for c in configs}
+
+    existing: dict[str, str] = {}
+    for tool in await el_client.list_tools(api_key):
+        name, url = _tool_name_and_url(tool)
+        if name in wanted_urls and url == wanted_urls[name] and tool.get("id"):
+            existing.setdefault(name, tool["id"])
+
+    tool_ids: list[str] = []
+    for config in configs:
+        tool_id = existing.get(config["name"])
+        if tool_id:
+            await el_client.update_tool(api_key, tool_id, config)
+        else:
+            tool_id = await el_client.create_tool(api_key, config)
+        tool_ids.append(tool_id)
+    logger.info(
+        "elevenlabs_tools_upserted",
+        created=len(configs) - len(existing),
+        updated=len(existing),
+    )
+    return tool_ids
 
 
 async def sync_agent(
@@ -97,28 +126,31 @@ async def sync_agent(
     voice_id: str | None,
     language: str,
     tool_webhook_base_url: str | None,
+    tool_request_headers: dict[str, Any] | None = None,
 ) -> str:
-    """Create or update the ElevenLabs agent. Returns the external_agent_id.
+    """Upsert tools, then create or update the ElevenLabs agent. Returns the external agent_id.
 
-    If ``external_agent_id`` is None, creates a new agent.
-    If it already exists, patches it with the latest config.
+    With ``tool_webhook_base_url`` None the agent's tool list is left as it is.
     Raises on API failure.
     """
+    tool_ids: list[str] | None = None
+    if tool_webhook_base_url:
+        tool_ids = await upsert_tools(api_key, tool_webhook_base_url, tool_request_headers)
+
     payload = _build_agent_payload(
         name=name,
         system_prompt=system_prompt,
         first_message=first_message,
         voice_id=voice_id,
         language=language,
-        tool_webhook_base_url=tool_webhook_base_url,
+        tool_ids=tool_ids,
     )
 
     if external_agent_id:
         await el_client.update_agent(api_key, external_agent_id, payload)
         return external_agent_id
-    else:
-        result = await el_client.create_agent(api_key, payload)
-        agent_id: str = result.get("agent_id") or result.get("id") or ""
-        if not agent_id:
-            raise RuntimeError(f"ElevenLabs create_agent returned no agent_id: {result}")
-        return agent_id
+    result = await el_client.create_agent(api_key, payload)
+    agent_id: str = result.get("agent_id") or result.get("id") or ""
+    if not agent_id:
+        raise RuntimeError(f"ElevenLabs create_agent returned no agent_id: {result}")
+    return agent_id

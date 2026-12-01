@@ -42,13 +42,13 @@ RESERVED_HANDLER_KWARGS = frozenset(
 
 
 def context_body_properties() -> dict[str, dict[str, Any]]:
-    """request_body_schema properties that ElevenLabs fills from dynamic variables."""
+    """request_body_schema properties that ElevenLabs fills from dynamic variables.
+
+    No ``description``: ElevenLabs treats description / dynamic_variable /
+    constant_value as mutually exclusive sources for a property.
+    """
     return {
-        field: {
-            "type": "string",
-            "description": f"Call context ({variable}); filled by the platform.",
-            "dynamic_variable": variable,
-        }
+        field: {"type": "string", "dynamic_variable": variable}
         for field, variable in CONTEXT_FIELDS.items()
     }
 
@@ -67,3 +67,101 @@ def split_payload(payload: dict[str, Any]) -> tuple[dict[str, str], dict[str, An
         if k not in CONTEXT_FIELDS and k not in RESERVED_HANDLER_KWARGS
     }
     return context, args
+
+
+# ---------------------------------------------------------------------------
+# Webhook tool definitions (built from the same schemas the OpenAI voice path uses)
+# ---------------------------------------------------------------------------
+
+# Not exposed to ElevenLabs agents during the pilot: an agent placing further
+# outbound calls on its own is out of scope (see the integration plan).
+EXCLUDED_TOOLS = frozenset({"initiate_ai_call"})
+
+_LITERAL_TYPES = frozenset({"string", "integer", "number", "boolean"})
+
+
+def _el_property(schema: dict[str, Any], name: str) -> dict[str, Any]:
+    """Convert one OpenAI/JSON-schema property to ElevenLabs' schema dialect.
+
+    ElevenLabs needs every LLM-filled property to carry a description, has no
+    ``items`` on literals and only allows ``enum`` on strings.
+    """
+    kind = schema.get("type", "string")
+    description = (schema.get("description") or "").strip() or f"The {name.replace('_', ' ')}."
+    if kind == "object":
+        return {
+            "type": "object",
+            "description": description,
+            "properties": {
+                k: _el_property(v, k) for k, v in (schema.get("properties") or {}).items()
+            },
+            "required": list(schema.get("required") or []),
+        }
+    if kind == "array":
+        return {
+            "type": "array",
+            "description": description,
+            "items": _el_property(schema.get("items") or {"type": "string"}, f"{name} item"),
+        }
+    if kind not in _LITERAL_TYPES:
+        kind = "string"
+    prop: dict[str, Any] = {"type": kind, "description": description}
+    if kind == "string" and schema.get("enum"):
+        prop["enum"] = [str(v) for v in schema["enum"]]
+    return prop
+
+
+def tool_url(base_url: str, tool_name: str) -> str:
+    """Veerox webhook URL for a tool (routers/elevenlabs_webhooks.py serves these)."""
+    return f"{base_url.rstrip('/')}/{tool_name.replace('_', '-')}"
+
+
+def _function_schemas() -> list[dict[str, Any]]:
+    """(name, description, parameters) for every tool an ElevenLabs agent gets."""
+    from apps.api.core import whatsapp_trigger  # noqa: PLC0415
+    from apps.api.core.tools import TOOL_DEFINITIONS  # noqa: PLC0415
+
+    out: list[dict[str, Any]] = []
+    for definition in TOOL_DEFINITIONS:
+        fn = definition.get("function", definition)
+        if fn["name"] not in EXCLUDED_TOOLS:
+            out.append(fn)
+    if whatsapp_trigger.is_enabled():  # same condition as the OpenAI voice path
+        out.append(whatsapp_trigger.SEND_WHATSAPP_DETAILS_TOOL)
+    return out
+
+
+def build_tool_configs(
+    base_url: str,
+    request_headers: dict[str, Any] | None = None,
+    response_timeout_secs: int = 20,
+) -> list[dict[str, Any]]:
+    """ElevenLabs ``tool_config`` objects for POST/PATCH /v1/convai/tools.
+
+    Each body = the model's parameters + the context fields ElevenLabs fills
+    from dynamic variables. ``request_headers`` carries the webhook auth
+    header (set in step 5).
+    """
+    configs: list[dict[str, Any]] = []
+    for fn in _function_schemas():
+        params = fn.get("parameters") or {}
+        body = _el_property({**params, "type": "object"}, fn["name"])
+        body["description"] = f"Arguments for {fn['name']}."
+        body["properties"].update(context_body_properties())
+        api_schema: dict[str, Any] = {
+            "url": tool_url(base_url, fn["name"]),
+            "method": "POST",
+            "request_body_schema": body,
+        }
+        if request_headers:
+            api_schema["request_headers"] = dict(request_headers)
+        configs.append(
+            {
+                "type": "webhook",
+                "name": fn["name"],
+                "description": fn.get("description") or fn["name"],
+                "response_timeout_secs": response_timeout_secs,
+                "api_schema": api_schema,
+            }
+        )
+    return configs

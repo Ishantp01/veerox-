@@ -29,7 +29,9 @@ def resolve_api_key(org: Any) -> str | None:
         try:
             return decrypt_secret(encrypted)
         except Exception:  # noqa: BLE001
-            logger.warning("elevenlabs_agents_key_decrypt_failed", org_id=str(getattr(org, "id", "")))
+            logger.warning(
+                "elevenlabs_agents_key_decrypt_failed", org_id=str(getattr(org, "id", ""))
+            )
     return settings.elevenlabs_agents_api_key
 
 
@@ -73,7 +75,7 @@ class ElevenLabsAgentsProvider(VoiceProvider):
     async def initiate_call(
         self,
         to_e164: str,
-        answer_url: str,          # not used by ElevenLabs — ElevenLabs manages the call
+        answer_url: str,  # not used by ElevenLabs — ElevenLabs manages the call
         org_id: UUID,
         hangup_url: str | None = None,
         from_number: str | None = None,  # ignored — the imported ElevenLabs number is the caller ID
@@ -86,7 +88,9 @@ class ElevenLabsAgentsProvider(VoiceProvider):
             raise RuntimeError("ElevenLabs Agents: no agent configured for this org.")
         phone_number_id = self._phone_number_id()
         if not phone_number_id:
-            raise RuntimeError("ElevenLabs Agents: no ElevenLabs phone number configured for this org.")
+            raise RuntimeError(
+                "ElevenLabs Agents: no ElevenLabs phone number configured for this org."
+            )
 
         # Dynamic variables: available to the agent/tools as {{org_id}} etc. and
         # echoed back on the post-call webhook. All strings so every tool can
