@@ -50,6 +50,25 @@ from apps.api.workers.runner import start_background_workers
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     setup_logging()
     init_sentry()
+    # Run any pending Alembic migrations at startup — safe to run on every
+    # deploy (alembic upgrade head is idempotent: a no-op when already current).
+    # This means the Render start command never needs changing — migrations
+    # always run before the app accepts traffic.
+    try:
+        import structlog as _structlog
+        from alembic.config import Config as _AlembicConfig
+        from alembic import command as _alembic_command
+        import os as _os
+
+        _log = _structlog.get_logger("migrations")
+        _ini = _os.path.join(_os.path.dirname(_os.path.dirname(_os.path.dirname(__file__))), "alembic.ini")
+        _cfg = _AlembicConfig(_ini)
+        _alembic_command.upgrade(_cfg, "head")
+        _log.info("migrations_ok")
+    except Exception as _exc:  # noqa: BLE001 — a migration failure must surface but not crash startup
+        import structlog as _structlog
+        _structlog.get_logger("migrations").error("migrations_failed", error=str(_exc))
+
     await ensure_env_seed_data_on_startup()
     try:
         import structlog
