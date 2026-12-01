@@ -311,18 +311,26 @@ const TELEPHONY_LABEL: Record<string, string> = {
   exotel: "Exotel",
 };
 
+/** Select value for "use the org's own Plivo numbers through Veerox". */
+const PLIVO_STREAM = "__plivo_stream__";
+
 function PhoneNumberCard({ canManage }: { canManage: boolean }) {
   const { data, isLoading } = useElevenLabsNumber();
   const setNumber = useSetElevenLabsNumber();
   const [pending, setPending] = useState<string | null>(null);
 
   const numbers = data?.numbers ?? [];
-  const current = data?.phone_number_id ?? "";
+  const viaPlivo = data?.telephony === "plivo_stream";
+  const current = viaPlivo ? PLIVO_STREAM : (data?.phone_number_id ?? "");
   const selectValue = pending ?? current;
   const usingPlatformDefault = !current && !!data?.platform_default_phone_number_id;
 
   function handleSave() {
-    setNumber.mutate(selectValue || null, { onSuccess: () => setPending(null) });
+    const body =
+      selectValue === PLIVO_STREAM
+        ? { telephony: "plivo_stream" as const }
+        : { phone_number_id: selectValue || null };
+    setNumber.mutate(body, { onSuccess: () => setPending(null) });
   }
 
   return (
@@ -335,8 +343,8 @@ function PhoneNumberCard({ canManage }: { canManage: boolean }) {
           <div>
             <p className="text-sm font-semibold text-slate-800 dark:text-slate-100">Calling number</p>
             <p className="mt-0.5 text-xs text-slate-500">
-              The number your agent calls from and answers on. Import it first in the ElevenLabs
-              dashboard (Phone Numbers), via Twilio or SIP trunk.
+              The number your agent calls from and answers on. Use your Plivo numbers through
+              Veerox (works for Indian numbers), or a number imported in the ElevenLabs dashboard.
             </p>
           </div>
         </div>
@@ -355,14 +363,11 @@ function PhoneNumberCard({ canManage }: { canManage: boolean }) {
             {!canManage ? (
               <p className="text-sm text-slate-600 dark:text-slate-300">
                 {(() => {
+                  if (viaPlivo) return "Your Plivo numbers, through Veerox";
                   const selected = numbers.find((n) => n.selected);
                   if (selected) return `${selected.phone_number}${selected.label ? ` · ${selected.label}` : ""}`;
                   return "No number assigned yet. Ask the platform administrator to assign one.";
                 })()}
-              </p>
-            ) : numbers.length === 0 && !data.error ? (
-              <p className="text-sm text-slate-500">
-                No numbers found in your ElevenLabs workspace yet.
               </p>
             ) : (
               <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
@@ -378,6 +383,9 @@ function PhoneNumberCard({ canManage }: { canManage: boolean }) {
                       {data.platform_default_phone_number_id
                         ? "— Platform default number —"
                         : "— Not selected —"}
+                    </option>
+                    <option value={PLIVO_STREAM}>
+                      My Plivo numbers, through Veerox (recommended for Indian numbers)
                     </option>
                     {numbers.map((n) => (
                       <option

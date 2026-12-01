@@ -41,6 +41,8 @@ def resolve_api_key(org: Any) -> str | None:
 
 def resolve_phone_number(org: Any) -> tuple[str | None, str]:
     """(ElevenLabs phone_number_id, telephony) for this org; platform default when unset."""
+    if org is not None and getattr(org, "elevenlabs_telephony", None) == "plivo_stream":
+        return None, "plivo_stream"
     org_number = getattr(org, "elevenlabs_phone_number_id", None) if org is not None else None
     if org_number:
         return org_number, getattr(org, "elevenlabs_telephony", None) or "twilio"

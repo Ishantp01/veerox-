@@ -155,6 +155,21 @@ ElevenLabs Agents (new, opt-in per org):
 
 ---
 
+## Indian / Plivo numbers: use "Plivo numbers, through Veerox"
+
+Plivo rejects Indian calls SIP-trunked to ElevenLabs (`domestic_anchored_terms_not_met`). Instead the
+number stays on Plivo's normal Voice API and Veerox bridges the audio to the ElevenLabs agent
+(`apps/api/channels/voice/providers/elevenlabs/stream_bridge.py`, WebSocket `/voice/elevenlabs-stream`):
+
+1. Render env vars as below (no ElevenLabs phone number or post-call webhook needed; transcripts are
+   fetched from ElevenLabs after each call).
+2. Veerox → ElevenLabs Agents → Calling number → **My Plivo numbers, through Veerox** → Save.
+3. **Sync to ElevenLabs** again (sets the agent's audio to ulaw_8000 in and out, as Plivo streams).
+4. **Call me** on the agent card — dials from your Plivo number; the answer route streams the call to
+   this agent even while the org is still on OpenAI.
+5. When happy, **Enable ElevenLabs Agents**: Dial page, inbound calls to the org's Plivo numbers,
+   campaigns and follow-ups then use the agent. **Switch back to OpenAI** reverts instantly.
+
 ## To activate ElevenLabs Agents for an org (once Phase 6 done)
 
 1. In ElevenLabs: import the calling number (Phone Numbers → Twilio or SIP trunk) and create a

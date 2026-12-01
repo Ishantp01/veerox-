@@ -92,6 +92,36 @@ async def list_agents(api_key: str) -> list[dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
+# Conversations (WebSocket bridge: signed URL to start, transcript after)
+# ---------------------------------------------------------------------------
+
+
+async def get_signed_url(api_key: str, agent_id: str) -> str:
+    """GET /v1/convai/conversation/get-signed-url?agent_id= — a one-off wss:// URL for this agent."""
+    r = await _http.get(
+        f"{_BASE}/convai/conversation/get-signed-url",
+        headers=_headers(api_key),
+        params={"agent_id": agent_id},
+    )
+    r.raise_for_status()
+    url: str = r.json().get("signed_url") or ""
+    if not url:
+        raise RuntimeError("ElevenLabs get-signed-url returned no signed_url")
+    return url
+
+
+async def get_conversation(api_key: str, conversation_id: str) -> dict[str, Any] | None:
+    """GET /v1/convai/conversations/{id} — the finished conversation, or None on 404."""
+    r = await _http.get(
+        f"{_BASE}/convai/conversations/{conversation_id}", headers=_headers(api_key)
+    )
+    if r.status_code == 404:
+        return None
+    r.raise_for_status()
+    return r.json()
+
+
+# ---------------------------------------------------------------------------
 # Tools (attached to agents via conversation_config.agent.prompt.tool_ids)
 # ---------------------------------------------------------------------------
 

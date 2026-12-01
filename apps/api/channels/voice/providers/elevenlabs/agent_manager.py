@@ -47,6 +47,7 @@ def _build_agent_payload(
     language: str = "hi",
     tool_ids: list[str] | None = None,
     tool_token: str | None = None,
+    audio_format: str | None = None,
 ) -> dict[str, Any]:
     """Build the ElevenLabs agent create/update payload.
 
@@ -78,8 +79,15 @@ def _build_agent_payload(
     }
     if first_message:
         payload["conversation_config"]["agent"]["first_message"] = first_message
+    tts: dict[str, Any] = {}
     if voice_id:
-        payload["conversation_config"]["tts"] = {"voice_id": voice_id}
+        tts["voice_id"] = voice_id
+    if audio_format:
+        # Plivo-via-Veerox streams μ-law 8 kHz both ways (stream_bridge.py).
+        tts["agent_output_audio_format"] = audio_format
+        payload["conversation_config"]["asr"] = {"user_input_audio_format": audio_format}
+    if tts:
+        payload["conversation_config"]["tts"] = tts
     return payload
 
 
@@ -133,6 +141,7 @@ async def sync_agent(
     language: str,
     tool_webhook_base_url: str | None,
     tool_token: str | None = None,
+    audio_format: str | None = None,
 ) -> str:
     """Upsert tools, then create or update the ElevenLabs agent. Returns the external agent_id.
 
@@ -155,6 +164,7 @@ async def sync_agent(
         language=language,
         tool_ids=tool_ids,
         tool_token=tool_token,
+        audio_format=audio_format,
     )
 
     if external_agent_id:

@@ -23,6 +23,7 @@ from uuid import UUID
 
 import structlog
 
+from apps.api.channels.voice import failover as voice_failover
 from apps.api.channels.voice.providers.base import CallResult, VoiceProvider
 from apps.api.channels.voice.providers.openai_provider import OpenAIRealtimeProvider
 from apps.api.config import settings
@@ -61,6 +62,20 @@ class UnavailableProvider(VoiceProvider):
         return "failed"
 
 
+class PlivoStreamElevenLabsProvider(OpenAIRealtimeProvider):
+    """ElevenLabs Agents over Plivo's Voice API ("plivo_stream").
+
+    Dials exactly like the OpenAI pipeline (Plivo, same answer_url); the
+    answer route sees the org is on ElevenLabs + plivo_stream and streams the
+    call to the ElevenLabs bridge (providers/elevenlabs/stream_bridge.py).
+    Named ``elevenlabs_agents`` so callers skip the OpenAI pre-connect.
+    """
+
+    @property
+    def name(self) -> str:
+        return "elevenlabs_agents"
+
+
 def get_provider_for_org(
     org: Org | None,
     plivo_creds: PlivoCredentials | None,
@@ -81,6 +96,30 @@ def get_provider_for_org(
         )
 
     org_provider = getattr(org, "voice_agent_provider", None) if org is not None else None
+
+    if org_provider == "elevenlabs_agents" and getattr(org, "elevenlabs_telephony", None) == "plivo_stream":
+        from apps.api.channels.voice.providers.elevenlabs.provider import (  # noqa: PLC0415
+            resolve_api_key,
+        )
+
+        missing = []
+        if not resolve_api_key(org):
+            missing.append("API key")
+        if not getattr(org, "elevenlabs_agent_id", None):
+            missing.append("synced agent")
+        if not voice_failover.is_configured(plivo_creds, None):
+            missing.append("Plivo credentials")
+        if not settings.elevenlabs_agents_tool_secret:
+            missing.append("ELEVENLABS_AGENTS_TOOL_SECRET")
+        if missing:
+            logger.error("elevenlabs_agents_not_configured", org_id=str(org.id), missing=missing)
+            return UnavailableProvider(
+                "elevenlabs_agents",
+                "ElevenLabs Agents is selected but not set up: missing " + ", ".join(missing),
+            )
+        logger.info("voice_provider_selected", provider="elevenlabs_agents", telephony="plivo_stream", org_id=str(org.id))
+        # Plivo only: the bridge speaks Plivo's stream dialect.
+        return PlivoStreamElevenLabsProvider(plivo_creds, None, plivo_from_number, None, "plivo")
 
     if org_provider == "elevenlabs_agents":
         # Lazy import — avoids importing the ElevenLabs client on every request

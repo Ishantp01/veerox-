@@ -198,6 +198,9 @@ def create_app() -> FastAPI:
     app.include_router(voice_router)
     app.include_router(voice_stream_router)
     app.include_router(elevenlabs_webhooks.router)  # ElevenLabs Agents tool + post-call webhooks
+    from apps.api.channels.voice.providers.elevenlabs import stream_bridge as _el_stream_bridge
+
+    app.include_router(_el_stream_bridge.router)  # Plivo Voice API ⇄ ElevenLabs agent audio bridge
 
     return app
 

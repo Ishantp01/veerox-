@@ -4888,6 +4888,7 @@ async def sync_voice_agent(
             language=agent.language,
             tool_webhook_base_url=tool_webhook_base,
             tool_token=elevenlabs_tool_token(org_record.id),
+            audio_format="ulaw_8000" if org_record.elevenlabs_telephony == "plivo_stream" else None,
         )
     except Exception as exc:  # noqa: BLE001
         agent.sync_status = "failed"
@@ -4957,6 +4958,7 @@ async def test_call_voice_agent(
     payload: VoiceAgentTestCallIn,
     db: DbDep,
     org: RequestOrgDep,
+    redis: RedisDep,
     member_scope: MemberScopeDep,
     x_admin_token: str | None = Header(None),
 ) -> VoiceAgentTestCallOut:
@@ -5003,6 +5005,9 @@ async def test_call_voice_agent(
         ) from exc
 
     org_record = await db.get(Org, org)
+    if org_record.elevenlabs_telephony == "plivo_stream":
+        return await _test_call_via_plivo_stream(db, redis, org, org_record, agent, to_phone)
+
     provider = ElevenLabsAgentsProvider(org=org_record, agent_id=agent.external_agent_id)
     missing = provider.missing_configuration()
     if missing:
@@ -5029,6 +5034,48 @@ async def test_call_voice_agent(
         conversation_id=result.call_id or None,
         call_sid=(result.raw or {}).get("call_sid"),
     )
+
+
+async def _test_call_via_plivo_stream(
+    db: AsyncSession, redis: RedisDep, org: UUID, org_record: Org, agent: object, to_phone: str
+) -> VoiceAgentTestCallOut:
+    """Test call for Plivo-via-Veerox: dial with Plivo; the answer URL names this
+    agent, so /voice/answer streams the call to the ElevenLabs bridge even
+    while the org itself is still on OpenAI."""
+    from apps.api.channels.voice.providers.elevenlabs import stream_bridge  # noqa: PLC0415
+
+    missing = []
+    plivo_creds = resolve_plivo_credentials(org_record)
+    if not voice_failover.is_configured(plivo_creds, None):
+        missing.append("Plivo credentials")
+    if not settings.elevenlabs_agents_tool_secret:
+        missing.append("ELEVENLABS_AGENTS_TOOL_SECRET")
+    plivo_from, _ = await get_rotating_numbers(db, redis, org)
+    if not plivo_from:
+        missing.append("Plivo number")
+    if missing:
+        raise HTTPException(
+            status_code=503, detail="ElevenLabs Agents is not set up: missing " + ", ".join(missing)
+        )
+    try:
+        result, _provider = await voice_failover.initiate_call(
+            plivo_creds,
+            None,
+            to_phone,
+            stream_bridge.answer_url(org, test_agent=agent.external_agent_id),
+            plivo_from_number=plivo_from,
+            preferred_provider="plivo",
+        )
+    except httpx.HTTPError as exc:
+        logger.warning("voice_agent_test_call_failed", org_id=str(org), error_type=type(exc).__name__)
+        raise HTTPException(status_code=502, detail="Plivo could not place the call") from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    call_id = result.get("request_uuid") or ""
+    if isinstance(call_id, list):
+        call_id = call_id[0] if call_id else ""
+    logger.info("voice_agent_test_call_placed", org_id=str(org), telephony="plivo_stream", call_id=call_id)
+    return VoiceAgentTestCallOut(status="queued", conversation_id=None, call_sid=str(call_id) or None)
 
 
 @router.put(
@@ -5078,7 +5125,9 @@ class ElevenLabsNumberSettingsOut(BaseModel):
 
 
 class ElevenLabsNumberIn(BaseModel):
-    phone_number_id: str | None  # None clears the org's selection
+    phone_number_id: str | None = None  # None clears the org's selection
+    # "plivo_stream": use the org's own Plivo numbers through Veerox (no ElevenLabs number).
+    telephony: str | None = None
 
 
 # Telephony types ElevenLabs can place outbound agent calls through.
@@ -5093,8 +5142,25 @@ def _elevenlabs_error_message(exc: httpx.HTTPError, status: int | None) -> str:
             "server: it must be a valid key with ElevenLabs Agents access, without quotes or spaces."
         )
     if status is not None:
-        return f"ElevenLabs returned HTTP {status} while loading numbers."
+        return f"ElevenLabs returned HTTP {status} while loading numbers{_elevenlabs_reason(exc)}."
     return f"Could not reach ElevenLabs ({type(exc).__name__})."
+
+
+def _elevenlabs_reason(exc: httpx.HTTPError) -> str:
+    """ElevenLabs' own error text (``{"detail": {"message": ...}}`` or ``{"detail": "..."}``), short."""
+    response = getattr(exc, "response", None)
+    if response is None:
+        return ""
+    try:
+        detail = response.json().get("detail")
+    except Exception:  # noqa: BLE001
+        return ""
+    if isinstance(detail, dict):
+        detail = detail.get("message") or detail.get("status")
+    elif isinstance(detail, list) and detail:
+        detail = (detail[0] or {}).get("msg") if isinstance(detail[0], dict) else detail[0]
+    text = str(detail or "").strip()
+    return f": {text[:200]}" if text else ""
 
 
 async def _elevenlabs_number_settings(db: AsyncSession, org: UUID) -> ElevenLabsNumberSettingsOut:
@@ -5131,7 +5197,9 @@ async def _elevenlabs_number_settings(db: AsyncSession, org: UUID) -> ElevenLabs
         )
         out.error = _elevenlabs_error_message(exc, status)
         return out
-    effective_id = selected_id or settings.elevenlabs_agents_phone_number_id
+    effective_id = None if record.elevenlabs_telephony == "plivo_stream" else (
+        selected_id or settings.elevenlabs_agents_phone_number_id
+    )
     out.numbers = [
         ElevenLabsPhoneNumberOut(**n, selected=n["phone_number_id"] == effective_id) for n in numbers
     ]
@@ -5182,6 +5250,18 @@ async def set_elevenlabs_number(
     record = await db.get(_Org, org)
     if record is None:
         raise HTTPException(status_code=404, detail="Org not found")
+
+    if body.telephony == "plivo_stream":
+        from apps.api.core.org_credentials import resolve_plivo_credentials as _resolve_plivo  # noqa: PLC0415
+
+        if _resolve_plivo(record) is None:
+            raise HTTPException(status_code=422, detail="This organization has no Plivo credentials configured")
+        record.elevenlabs_phone_number_id = None
+        record.elevenlabs_telephony = "plivo_stream"
+        await db.commit()
+        return await _elevenlabs_number_settings(db, org)
+    if body.telephony not in (None, "twilio", "sip_trunk"):
+        raise HTTPException(status_code=422, detail="telephony must be plivo_stream, or omitted")
 
     phone_number_id = (body.phone_number_id or "").strip() or None
     if phone_number_id is None:

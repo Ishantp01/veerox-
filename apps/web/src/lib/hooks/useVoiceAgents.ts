@@ -94,14 +94,19 @@ export function useElevenLabsNumber() {
   });
 }
 
-/** PUT /admin/settings/elevenlabs-number — pick (or clear with null) the org's number */
+/** PUT /admin/settings/elevenlabs-number — pick an ElevenLabs number (null clears it),
+ * or `{ telephony: "plivo_stream" }` to use the org's Plivo numbers through Veerox. */
 export function useSetElevenLabsNumber() {
   const qc = useQueryClient();
-  return useMutation<ElevenLabsNumberSettings, Error, string | null>({
-    mutationFn: (phone_number_id) =>
+  return useMutation<
+    ElevenLabsNumberSettings,
+    Error,
+    { phone_number_id?: string | null; telephony?: "plivo_stream" }
+  >({
+    mutationFn: (body) =>
       apiFetch<ElevenLabsNumberSettings>("/admin/settings/elevenlabs-number", {
         method: "PUT",
-        body: JSON.stringify({ phone_number_id }),
+        body: JSON.stringify(body),
       }),
     onSuccess: (data) => qc.setQueryData(voiceAgentQueryKeys.elevenLabsNumber(), data),
   });

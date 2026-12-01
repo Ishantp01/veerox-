@@ -319,6 +319,27 @@ async def answer(request: Request, background: BackgroundTasks) -> Response:
 
     provider = "twilio" if is_twilio else "plivo"
 
+    # ElevenLabs Agents over Plivo's Voice API ("plivo_stream"): stream this call to
+    # the ElevenLabs bridge instead of the OpenAI one. None = the normal path below.
+    if not is_twilio:
+        from apps.api.channels.voice.providers.elevenlabs import stream_bridge  # noqa: PLC0415
+
+        el_xml = await stream_bridge.answer_xml(
+            org_id=org_id,
+            call_uuid=call_uuid,
+            caller=caller,
+            campaign_target_id=campaign_target_id,
+            test_agent=request.query_params.get("el_agent"),
+        )
+        if el_xml is not None:
+            if call_uuid and org_id:
+                background.add_task(
+                    _after_answer, call_uuid=call_uuid, org_id=org_id, caller=caller, provider=provider,
+                    is_outbound=is_outbound, is_twilio=is_twilio,
+                )
+            startup_mark(call_uuid, "answer_served")
+            return Response(content=el_xml, media_type="application/xml")
+
     # Usage metering (req §6) and the recording decision need the database, which on a slow link costs more than the
     # whole rest of this handler. Neither changes the answer we return, so both run after the response has been sent
     # (see ``_after_answer``): the caller is not kept waiting for a bookkeeping write.

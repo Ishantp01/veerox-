@@ -1,0 +1,350 @@
+"""Plivo Voice API ⇄ ElevenLabs agent bridge ("plivo_stream")."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import time
+import uuid
+from types import SimpleNamespace
+from typing import Any
+from urllib.parse import parse_qs, urlparse
+
+import httpx
+import pytest
+import respx
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from httpx import AsyncClient
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from apps.api.channels.voice.providers import factory
+from apps.api.channels.voice.providers.elevenlabs import agent_manager, stream_bridge
+from apps.api.config import settings
+from apps.api.core.org_credentials import PlivoCredentials
+from apps.api.db.models import Org
+
+ORG = uuid.uuid4()
+
+
+@pytest.fixture(autouse=True)
+def _configured(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "elevenlabs_agents_enabled", True)
+    monkeypatch.setattr(settings, "elevenlabs_agents_api_key", "k")
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", "master")
+    monkeypatch.setattr(settings, "public_base_url", "https://api.veerox.test")
+
+
+def _org(**fields: Any) -> SimpleNamespace:
+    base = {
+        "id": ORG,
+        "voice_agent_provider": "elevenlabs_agents",
+        "elevenlabs_telephony": "plivo_stream",
+        "elevenlabs_agent_id": "agent_default",
+        "elevenlabs_api_key_encrypted": None,
+        "elevenlabs_phone_number_id": None,
+    }
+    base.update(fields)
+    return SimpleNamespace(**base)
+
+
+# --- signed stream URL ----------------------------------------------------
+
+
+def _params(url: str) -> dict[str, str]:
+    return {k: v[0] for k, v in parse_qs(urlparse(url).query, keep_blank_values=True).items()}
+
+
+def test_stream_url_is_signed_and_tamper_evident() -> None:
+    url = stream_bridge.stream_url(
+        call_uuid="c1",
+        org_id=str(ORG),
+        agent="agent_a",
+        caller="+919800000001",
+        campaign_target_id=None,
+    )
+    assert url.startswith("wss://api.veerox.test/voice/elevenlabs-stream?")
+    params = _params(url)
+    sig = params.pop("sig")
+    assert stream_bridge.verify_stream_signature(params, sig)
+    assert not stream_bridge.verify_stream_signature({**params, "agent": "agent_other"}, sig)
+    assert not stream_bridge.verify_stream_signature({**params, "org_id": str(uuid.uuid4())}, sig)
+
+
+# --- answer routing -------------------------------------------------------
+
+
+@pytest.fixture
+def org_lookup(monkeypatch: pytest.MonkeyPatch):
+    holder: dict[str, Any] = {"org": _org(), "agents": {"agent_default", "agent_test"}}
+
+    async def fake(org_id):
+        return holder["org"], holder["agents"]
+
+    monkeypatch.setattr(stream_bridge, "_org_agent_ids", fake)
+    return holder
+
+
+async def _answer(**kw: Any) -> str | None:
+    args = {
+        "org_id": str(ORG),
+        "call_uuid": "c1",
+        "caller": "+919800000001",
+        "campaign_target_id": None,
+        "test_agent": None,
+    }
+    args.update(kw)
+    return await stream_bridge.answer_xml(**args)
+
+
+async def test_org_on_plivo_stream_gets_bridge_xml(org_lookup) -> None:
+    xml = await _answer()
+    assert "/voice/elevenlabs-stream?" in xml
+    assert "agent=agent_default" in xml
+    assert 'contentType="audio/x-mulaw;rate=8000"' in xml
+
+
+@pytest.mark.parametrize(
+    "fields", [{"voice_agent_provider": "openai_realtime"}, {"elevenlabs_telephony": "sip_trunk"}]
+)
+async def test_other_orgs_keep_normal_path(org_lookup, fields: dict) -> None:
+    org_lookup["org"] = _org(**fields)
+    assert await _answer() is None
+
+
+async def test_kill_switch_keeps_normal_path(org_lookup, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "elevenlabs_agents_enabled", False)
+    assert await _answer() is None
+
+
+async def test_test_call_routes_even_when_org_on_openai(org_lookup) -> None:
+    org_lookup["org"] = _org(voice_agent_provider="openai_realtime")
+    xml = await _answer(test_agent="agent_test")
+    assert "agent=agent_test" in xml
+
+
+async def test_foreign_test_agent_refused(org_lookup) -> None:
+    xml = await _answer(test_agent="agent_someone_else")
+    assert "<Hangup/>" in xml and "elevenlabs-stream" not in xml
+
+
+async def test_missing_setup_says_so_and_hangs_up(
+    org_lookup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", None)
+    xml = await _answer()
+    assert "<Hangup/>" in xml and "elevenlabs-stream" not in xml
+
+
+# --- the bridge -----------------------------------------------------------
+
+
+class FakeAgent:
+    """Stands in for the ElevenLabs agent socket; reacts to what the bridge sends."""
+
+    def __init__(self, *, end_after_pong: bool) -> None:
+        self.sent: list[dict[str, Any]] = []
+        self.incoming: asyncio.Queue[Any] = asyncio.Queue()
+        self.end_after_pong = end_after_pong
+        self.closed = False
+
+    async def __aenter__(self) -> "FakeAgent":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        self.closed = True
+
+    async def send(self, raw: str) -> None:
+        msg = json.loads(raw)
+        self.sent.append(msg)
+        if msg.get("type") == "conversation_initiation_client_data":
+            await self.incoming.put(
+                json.dumps(
+                    {
+                        "type": "conversation_initiation_metadata",
+                        "conversation_initiation_metadata_event": {
+                            "conversation_id": "conv_9",
+                            "user_input_audio_format": "ulaw_8000",
+                            "agent_output_audio_format": "ulaw_8000",
+                        },
+                    }
+                )
+            )
+        elif "user_audio_chunk" in msg:
+            await self.incoming.put(
+                json.dumps(
+                    {"type": "audio", "audio_event": {"audio_base_64": "AAAA", "event_id": 1}}
+                )
+            )
+            await self.incoming.put(
+                json.dumps({"type": "interruption", "interruption_event": {"event_id": 1}})
+            )
+            await self.incoming.put(
+                json.dumps({"type": "ping", "ping_event": {"event_id": 7, "ping_ms": 10}})
+            )
+        elif msg.get("type") == "pong" and self.end_after_pong:
+            await self.incoming.put(None)  # agent ended the call (end_call)
+
+    def __aiter__(self) -> "FakeAgent":
+        return self
+
+    async def __anext__(self) -> str:
+        msg = await self.incoming.get()
+        if msg is None:
+            raise StopAsyncIteration
+        return msg
+
+
+@pytest.fixture
+def bridge_env(monkeypatch: pytest.MonkeyPatch):
+    env: dict[str, Any] = {"hangups": [], "saved": []}
+
+    async def signed(api_key, agent_id):
+        env["signed_for"] = agent_id
+        return "wss://fake"
+
+    async def load_org(org_id):
+        return _org()
+
+    async def hangup(org, call_uuid):
+        env["hangups"].append(call_uuid)
+        return "ok"
+
+    async def save_later(api_key, conversation_id):
+        env["saved"].append(conversation_id)
+
+    monkeypatch.setattr(stream_bridge.el_client, "get_signed_url", signed)
+    monkeypatch.setattr(stream_bridge, "_load_org", load_org)
+    monkeypatch.setattr(stream_bridge, "_hangup_plivo", hangup)
+    monkeypatch.setattr(stream_bridge, "save_conversation_later", save_later)
+    monkeypatch.setattr(stream_bridge, "_MAX_TAIL_WAIT_SECONDS", 0.2)
+
+    def use_agent(agent: FakeAgent) -> None:
+        env["agent"] = agent
+        monkeypatch.setattr(stream_bridge, "_connect_agent", lambda url: agent)
+
+    env["use_agent"] = use_agent
+    app = FastAPI()
+    app.include_router(stream_bridge.router)
+    env["client"] = TestClient(app)
+    return env
+
+
+def _ws_path(agent: str = "agent_default") -> str:
+    url = stream_bridge.stream_url(
+        call_uuid="call_1",
+        org_id=str(ORG),
+        agent=agent,
+        caller="+919800000001",
+        campaign_target_id=None,
+    )
+    return url.split("api.veerox.test", 1)[1]
+
+
+def test_bad_signature_rejected(bridge_env) -> None:
+    from starlette.websockets import WebSocketDisconnect
+
+    bridge_env["use_agent"](FakeAgent(end_after_pong=True))
+    with pytest.raises(WebSocketDisconnect):
+        with bridge_env["client"].websocket_connect(_ws_path().replace("sig=", "sig=0")) as ws:
+            ws.receive_text()
+
+
+def test_relays_audio_both_ways_and_hangs_up_when_agent_ends(bridge_env) -> None:
+    agent = FakeAgent(end_after_pong=True)
+    bridge_env["use_agent"](agent)
+    received: list[dict[str, Any]] = []
+    with bridge_env["client"].websocket_connect(_ws_path()) as ws:
+        ws.send_text(json.dumps({"event": "start", "start": {"streamId": "s1"}}))
+        ws.send_text(json.dumps({"event": "media", "media": {"payload": "dXNlcg=="}}))
+        received.append(json.loads(ws.receive_text()))
+        received.append(json.loads(ws.receive_text()))
+        # Plivo keeps the socket open (keepCallAlive) until we hang up the call.
+        time.sleep(1.0)
+
+    init = agent.sent[0]
+    assert init["type"] == "conversation_initiation_client_data"
+    assert init["dynamic_variables"]["org_id"] == str(ORG)
+    assert init["dynamic_variables"]["customer_phone"] == "+919800000001"
+    assert init["dynamic_variables"]["secret__veerox_tool_token"]
+    assert {"user_audio_chunk": "dXNlcg=="} in agent.sent
+    assert {"type": "pong", "event_id": 7} in agent.sent
+    assert received[0]["event"] == "playAudio"
+    assert received[0]["media"] == {
+        "contentType": "audio/x-mulaw",
+        "sampleRate": 8000,
+        "payload": "AAAA",
+    }
+    assert received[1] == {"event": "clearAudio"}
+    assert bridge_env["signed_for"] == "agent_default"
+    assert bridge_env["hangups"] == ["call_1"]
+    assert bridge_env["saved"] == ["conv_9"]
+
+
+def test_caller_hangup_closes_agent_without_hanging_up(bridge_env) -> None:
+    agent = FakeAgent(end_after_pong=False)
+    bridge_env["use_agent"](agent)
+    with bridge_env["client"].websocket_connect(_ws_path()) as ws:
+        ws.send_text(json.dumps({"event": "start", "start": {"streamId": "s1"}}))
+        ws.send_text(json.dumps({"event": "stop"}))
+    assert agent.closed
+    assert bridge_env["hangups"] == []
+
+
+# --- outbound dialer, number setting, sync --------------------------------
+
+
+def test_factory_returns_plivo_dialer_named_elevenlabs() -> None:
+    creds = PlivoCredentials(auth_id="MA", auth_token="t")
+    provider = factory.get_provider_for_org(_org(), creds, None, plivo_from_number="+912200000000")
+    assert isinstance(provider, factory.PlivoStreamElevenLabsProvider)
+    assert provider.name == "elevenlabs_agents"
+
+
+def test_factory_names_missing_plivo_credentials() -> None:
+    provider = factory.get_provider_for_org(_org(), None, None)
+    assert isinstance(provider, factory.UnavailableProvider)
+    assert "Plivo credentials" in provider.reason
+
+
+def test_sync_sets_ulaw_both_ways() -> None:
+    payload = agent_manager._build_agent_payload("n", "p", None, "v1", audio_format="ulaw_8000")
+    cc = payload["conversation_config"]
+    assert cc["asr"] == {"user_input_audio_format": "ulaw_8000"}
+    assert cc["tts"] == {"voice_id": "v1", "agent_output_audio_format": "ulaw_8000"}
+
+
+async def test_number_setting_accepts_plivo_stream(
+    client: AsyncClient, db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    org_id = uuid.UUID(settings.default_org_id)
+    db_session.add(
+        Org(
+            id=org_id,
+            name="Org",
+            elevenlabs_phone_number_id="pn_old",
+            elevenlabs_telephony="sip_trunk",
+        )
+    )
+    await db_session.commit()
+    from apps.api.routers import admin as admin_router
+
+    monkeypatch.setattr(
+        "apps.api.core.org_credentials.resolve_plivo_credentials",
+        lambda org: PlivoCredentials(auth_id="MA", auth_token="t"),
+    )
+    with respx.mock:
+        respx.get("https://api.elevenlabs.io/v1/convai/phone-numbers").mock(
+            return_value=httpx.Response(200, json=[])
+        )
+        r = await client.put(
+            "/admin/settings/elevenlabs-number",
+            headers={"X-Admin-Token": settings.admin_token},
+            json={"telephony": "plivo_stream"},
+        )
+    assert r.status_code == 200, r.text
+    assert r.json()["telephony"] == "plivo_stream"
+    org = await db_session.get(Org, org_id)
+    await db_session.refresh(org)
+    assert (org.elevenlabs_telephony, org.elevenlabs_phone_number_id) == ("plivo_stream", None)
+    assert admin_router  # imported for the route
