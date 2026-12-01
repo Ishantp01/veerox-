@@ -16,6 +16,7 @@ import structlog
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.channels.voice.providers.elevenlabs import client as el_client
+from apps.api.channels.voice.providers.elevenlabs.tool_registry import DYNAMIC_VARIABLE_PLACEHOLDERS
 from apps.api.db.session import AsyncSessionLocal
 
 logger = structlog.get_logger(__name__)
@@ -69,6 +70,11 @@ def _build_agent_payload(
             "agent": {
                 "prompt": {"prompt": system_prompt},
                 "language": language,
+                # Defaults for our per-call variables so inbound calls (no
+                # initiation data) still resolve every {{var}} tools reference.
+                "dynamic_variables": {
+                    "dynamic_variable_placeholders": dict(DYNAMIC_VARIABLE_PLACEHOLDERS),
+                },
             },
         },
     }
