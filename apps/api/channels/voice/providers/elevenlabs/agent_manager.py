@@ -39,6 +39,19 @@ END_CALL_BUILT_IN_TOOL: dict[str, Any] = {
 }
 
 
+# Short acknowledgements a caller says while the agent is talking. Without
+# this list ElevenLabs treats a lone "okay"/"haan" as an interruption: the
+# agent stops mid-sentence and answers the "okay". Hinglish callers use both
+# scripts, so Latin and Devanagari forms are listed. ElevenLabs' own default
+# terms are kept too (merge_with_default_ignore_terms).
+BACKCHANNEL_IGNORE_TERMS: list[str] = [
+    "ok", "okay", "okk", "hmm", "hm", "haan", "haa", "han", "ha", "ji", "haan ji", "ji haan",
+    "achha", "acha", "accha", "theek hai", "thik hai", "theek", "sahi", "right", "yes", "yeah",
+    "sure", "alright", "got it",
+    "हाँ", "हां", "हाँ जी", "जी", "जी हाँ", "ठीक है", "ठीक", "अच्छा", "ओके", "हम्म", "सही",
+]
+
+
 def _build_agent_payload(
     name: str,
     system_prompt: str,
@@ -68,6 +81,10 @@ def _build_agent_payload(
     payload: dict[str, Any] = {
         "name": name,
         "conversation_config": {
+            "turn": {
+                "interruption_ignore_terms": list(BACKCHANNEL_IGNORE_TERMS),
+                "merge_with_default_ignore_terms": True,
+            },
             "agent": {
                 "prompt": prompt,
                 "language": language,

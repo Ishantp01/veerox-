@@ -284,3 +284,10 @@ async def test_post_call_bad_signature_rejected(monkeypatch: pytest.MonkeyPatch)
             headers={"ElevenLabs-Signature": "t=1,v0=bad"},
         )
     assert r.status_code == 403
+
+
+def test_short_acknowledgements_do_not_interrupt_the_agent() -> None:
+    turn = agent_manager._build_agent_payload("n", "p", None, None)["conversation_config"]["turn"]
+    assert turn["merge_with_default_ignore_terms"] is True
+    for word in ("okay", "haan", "hmm", "achha", "ji", "theek hai", "हाँ", "ठीक है"):
+        assert word in turn["interruption_ignore_terms"]
