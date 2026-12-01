@@ -16,6 +16,10 @@ import structlog
 
 from apps.api.channels.voice.providers.base import CallResult, VoiceProvider
 from apps.api.channels.voice.providers.elevenlabs import client as el_client
+from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
+    TOOL_TOKEN_VARIABLE,
+    tool_token,
+)
 from apps.api.config import settings
 from apps.api.core.crypto import decrypt_secret
 
@@ -100,6 +104,9 @@ class ElevenLabsAgentsProvider(VoiceProvider):
             "campaign_target_id": str(campaign_target_id) if campaign_target_id else "",
             "customer_phone": to_e164,
         }
+        token = tool_token(org_id)
+        if token:
+            dynamic_variables[TOOL_TOKEN_VARIABLE] = token
 
         result = await el_client.initiate_outbound_call(
             api_key=self._api_key,

@@ -4,7 +4,11 @@ ElevenLabs calls these endpoints when the AI agent needs to run a business
 action (capture a lead, book an appointment, etc.) or when a call ends.
 
 Security:
-  - Requests are authenticated in ``_verify_request``.
+  - Tool calls carry a per-org token (``X-Veerox-Tool-Token``, see
+    ``tool_registry.tool_token``), checked right after the org is resolved
+    and before anything is written. No ELEVENLABS_AGENTS_TOOL_SECRET = every
+    tool call refused (503).
+  - The post-call webhook is HMAC-signed (``webhook_handler.py``).
   - Tenant and customer are resolved server-side from call context that
     ElevenLabs injects from dynamic variables (see
     ``providers/elevenlabs/tool_registry.py``): the org comes from the
@@ -28,8 +32,11 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.channels.voice.providers.elevenlabs.client import verify_webhook_signature
-from apps.api.channels.voice.providers.elevenlabs.tool_registry import split_payload
+from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
+    TOOL_TOKEN_HEADER,
+    split_payload,
+    verify_tool_token,
+)
 from apps.api.channels.voice.providers.elevenlabs.webhook_handler import handle_post_call_webhook
 from apps.api.config import settings
 from apps.api.core.tools import DISPATCH_TABLE, _get_or_create_user_by_phone
@@ -40,24 +47,6 @@ from apps.api.db.session import AsyncSessionLocal
 logger = structlog.get_logger(__name__)
 
 router = APIRouter(prefix="/webhooks/elevenlabs", tags=["elevenlabs-agents"])
-
-
-# ---------------------------------------------------------------------------
-# Request authentication
-# ---------------------------------------------------------------------------
-
-
-def _verify_request(request: Request, raw_body: bytes) -> bool:
-    """Return True when the request is authentically from ElevenLabs.
-
-    Uses HMAC-SHA256 over the raw body, same as the post-call webhook.
-    When no secret is configured, all requests are allowed (dev/test).
-    """
-    secret = settings.elevenlabs_agents_webhook_secret
-    if not secret:
-        return True
-    sig = request.headers.get("ElevenLabs-Signature", "")
-    return verify_webhook_signature(secret, raw_body, sig)
 
 
 # ---------------------------------------------------------------------------
@@ -86,7 +75,9 @@ def _parse_uuid(value: str) -> UUID | None:
         return None
 
 
-async def _resolve_call_context(db: AsyncSession, context: dict[str, str]) -> CallContext:
+async def _resolve_call_context(
+    db: AsyncSession, context: dict[str, str], presented_token: str
+) -> CallContext:
     """Map ElevenLabs-injected call context to a Veerox tenant + customer.
 
     - Org: the one whose ``elevenlabs_agent_id`` is the calling agent. An
@@ -108,6 +99,10 @@ async def _resolve_call_context(db: AsyncSession, context: dict[str, str]) -> Ca
     claimed_org = context["org_id"]
     if claimed_org and _parse_uuid(claimed_org) != org_id:
         raise CallContextError("org_mismatch")
+
+    # Authenticate before writing anything (the customer lookup below can create a row).
+    if not verify_tool_token(org_id, presented_token):
+        raise CallContextError("bad_token")
 
     if context["customer_phone"]:
         direction, customer_phone = "outbound", context["customer_phone"]
@@ -154,11 +149,11 @@ async def _dispatch_tool(
     The body is the flat JSON ElevenLabs builds from the tool's
     request_body_schema: model arguments plus the context fields.
     """
-    raw_body = await request.body()
+    if not settings.elevenlabs_agents_tool_secret:
+        logger.error("elevenlabs_tool_secret_not_configured", tool=tool_name)
+        return JSONResponse({"error": "not_configured"}, status_code=503)
 
-    if not _verify_request(request, raw_body):
-        logger.warning("elevenlabs_tool_webhook_rejected", tool=tool_name)
-        return JSONResponse({"error": "unauthorized"}, status_code=403)
+    raw_body = await request.body()
 
     try:
         payload = json.loads(raw_body)
@@ -176,7 +171,9 @@ async def _dispatch_tool(
 
     async with AsyncSessionLocal() as db:
         try:
-            ctx = await _resolve_call_context(db, context_fields)
+            ctx = await _resolve_call_context(
+                db, context_fields, request.headers.get(TOOL_TOKEN_HEADER, "")
+            )
         except CallContextError as exc:
             logger.warning("elevenlabs_tool_context_rejected", tool=tool_name, reason=str(exc))
             return JSONResponse({"error": "unauthorized", "reason": str(exc)}, status_code=403)

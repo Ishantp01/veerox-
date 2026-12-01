@@ -4838,6 +4838,9 @@ async def sync_voice_agent(
 
     from apps.api.channels.voice.providers.elevenlabs import client as el_client
     from apps.api.channels.voice.providers.elevenlabs.agent_manager import sync_agent
+    from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
+        tool_token as elevenlabs_tool_token,
+    )
     from apps.api.channels.voice.providers.elevenlabs.provider import (
         resolve_api_key as resolve_elevenlabs_api_key,
     )
@@ -4856,6 +4859,8 @@ async def sync_voice_agent(
     api_key = resolve_elevenlabs_api_key(org_record)
     if not api_key:
         raise HTTPException(status_code=503, detail="ElevenLabs API key not configured")
+    if not settings.elevenlabs_agents_tool_secret:
+        raise HTTPException(status_code=503, detail="ELEVENLABS_AGENTS_TOOL_SECRET not configured")
 
     # Resolve script content.
     script_text = ""
@@ -4876,6 +4881,7 @@ async def sync_voice_agent(
             voice_id=agent.voice_id,
             language=agent.language,
             tool_webhook_base_url=tool_webhook_base,
+            tool_token=elevenlabs_tool_token(org_record.id),
         )
     except Exception as exc:  # noqa: BLE001
         agent.sync_status = "failed"

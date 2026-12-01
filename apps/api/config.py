@@ -487,6 +487,9 @@ class Settings(BaseSettings):
     elevenlabs_agents_enabled: bool = False
     elevenlabs_agents_api_key: str | None = None      # ELEVENLABS_AGENTS_API_KEY
     elevenlabs_agents_webhook_secret: str | None = None  # ELEVENLABS_AGENTS_WEBHOOK_SECRET
+    # Master secret for tool-call auth. Each org's token = HMAC(secret, org_id), sent by ElevenLabs
+    # in X-Veerox-Tool-Token. Unset = every tool call is refused (fail closed).
+    elevenlabs_agents_tool_secret: str | None = None  # ELEVENLABS_AGENTS_TOOL_SECRET
     # ID ElevenLabs assigns to a phone number imported into the workspace (Phone Numbers page),
     # NOT the E.164 number. Platform default until per-org numbers are mapped.
     elevenlabs_agents_phone_number_id: str | None = None  # ELEVENLABS_AGENTS_PHONE_NUMBER_ID

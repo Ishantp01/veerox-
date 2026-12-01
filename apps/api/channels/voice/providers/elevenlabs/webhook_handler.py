@@ -36,12 +36,15 @@ async def handle_post_call_webhook(request: Request) -> Response:
     """Entry point called by the elevenlabs_webhooks router."""
     raw_body = await request.body()
 
-    # Signature check — only enforced when a secret is configured.
-    if settings.elevenlabs_agents_webhook_secret:
-        sig = request.headers.get("ElevenLabs-Signature", "")
-        if not verify_webhook_signature(settings.elevenlabs_agents_webhook_secret, raw_body, sig):
-            logger.warning("elevenlabs_post_call_signature_rejected")
-            return Response(status_code=403)
+    # Fail closed: without a secret nothing can be verified, so nothing is accepted.
+    secret = settings.elevenlabs_agents_webhook_secret
+    if not secret:
+        logger.error("elevenlabs_post_call_secret_not_configured")
+        return Response(status_code=503)
+    sig = request.headers.get("ElevenLabs-Signature", "")
+    if not verify_webhook_signature(secret, raw_body, sig):
+        logger.warning("elevenlabs_post_call_signature_rejected")
+        return Response(status_code=403)
 
     try:
         payload: dict[str, Any] = json.loads(raw_body)

@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from apps.api.channels.voice.providers.elevenlabs import agent_manager
 from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
     CONTEXT_FIELDS,
+    TOOL_TOKEN_HEADER,
+    tool_token,
     context_body_properties,
     split_payload,
 )
@@ -29,7 +31,7 @@ URL = "/webhooks/elevenlabs/tools/lookup-customer"
 @pytest.fixture
 def calls(monkeypatch: pytest.MonkeyPatch, test_engine) -> list[dict[str, Any]]:
     """Route the webhook's own sessions to the test DB and record handler kwargs."""
-    monkeypatch.setattr(settings, "elevenlabs_agents_webhook_secret", None)
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", "master-secret")
     monkeypatch.setattr(
         elevenlabs_webhooks,
         "AsyncSessionLocal",
@@ -54,6 +56,16 @@ async def orgs(db_session: AsyncSession) -> None:
         ]
     )
     await db_session.commit()
+
+
+_AGENT_ORG = {"agent_a": ORG_A, "agent_b": ORG_B}
+
+
+async def _post(client: AsyncClient, url: str, json: dict[str, Any], token: str | None = None):
+    """POST with the per-org tool token ElevenLabs would send for this body's agent."""
+    if token is None:
+        token = tool_token(_AGENT_ORG.get(json.get("agent_id", ""), ORG_A)) or ""
+    return await client.post(url, json=json, headers={TOOL_TOKEN_HEADER: token})
 
 
 def _body(**overrides: str) -> dict[str, Any]:
@@ -95,8 +107,10 @@ def test_agent_payload_declares_placeholders() -> None:
 async def test_outbound_resolves_org_from_agent_and_customer_from_dynamic_var(
     client: AsyncClient, orgs: None, calls: list, db_session: AsyncSession
 ) -> None:
-    r = await client.post(
-        URL, json=_body(org_id=str(ORG_A), customer_phone="+919800000001", caller_id="+15550000000")
+    r = await _post(
+        client,
+        URL,
+        json=_body(org_id=str(ORG_A), customer_phone="+919800000001", caller_id="+15550000000"),
     )
     assert r.status_code == 200, r.text
     assert r.json() == {"status": "found"}
@@ -111,7 +125,7 @@ async def test_outbound_resolves_org_from_agent_and_customer_from_dynamic_var(
 async def test_inbound_uses_caller_id(
     client: AsyncClient, orgs: None, calls: list, db_session: AsyncSession
 ) -> None:
-    r = await client.post(URL, json=_body(agent_id="agent_b", caller_id="+919822222222"))
+    r = await _post(client, URL, json=_body(agent_id="agent_b", caller_id="+919822222222"))
     assert r.status_code == 200
     user = (
         await db_session.execute(select(User).where(User.id == calls[0]["user_id"]))
@@ -123,7 +137,7 @@ async def test_model_cannot_override_tenant(client: AsyncClient, orgs: None, cal
     body = _body(caller_id="+919833333333")
     body["user_id"] = str(uuid.uuid4())
     body["channel"] = "whatsapp"
-    r = await client.post(URL, json=body)
+    r = await _post(client, URL, json=body)
     assert r.status_code == 200
     assert calls[0]["org_id"] == ORG_A and calls[0]["channel"] == "voice"
     assert calls[0]["user_id"] != uuid.UUID(body["user_id"])
@@ -140,7 +154,7 @@ async def test_model_cannot_override_tenant(client: AsyncClient, orgs: None, cal
 async def test_untrusted_context_rejected(
     client: AsyncClient, orgs: None, calls: list, overrides: dict, reason: str
 ) -> None:
-    r = await client.post(URL, json=_body(**overrides))
+    r = await _post(client, URL, json=_body(**overrides))
     assert r.status_code == 403
     assert r.json()["reason"] == reason
     assert calls == []
@@ -149,7 +163,7 @@ async def test_untrusted_context_rejected(
 async def test_foreign_campaign_target_dropped(
     client: AsyncClient, orgs: None, calls: list
 ) -> None:
-    r = await client.post(URL, json=_body(campaign_target_id=str(uuid.uuid4())))
+    r = await _post(client, URL, json=_body(campaign_target_id=str(uuid.uuid4())))
     assert r.status_code == 200
     assert calls[0]["campaign_target_id"] is None
 
@@ -161,7 +175,7 @@ async def test_handler_exception_returns_recoverable_error(
         raise TypeError("missing arg")
 
     monkeypatch.setitem(DISPATCH_TABLE, "lookup_customer", boom)
-    r = await client.post(URL, json=_body())
+    r = await _post(client, URL, json=_body())
     assert r.status_code == 200
     assert r.json() == {"status": "error", "reason": "tool_execution_failed:TypeError"}
 
@@ -176,8 +190,40 @@ async def test_transfer_to_human_alias_route(
         return {"status": "notified"}
 
     monkeypatch.setitem(DISPATCH_TABLE, "transfer_to_human", fake)
-    r = await client.post(
-        "/webhooks/elevenlabs/tools/transfer-to-human", json=_body(reason="wants human")
+    r = await _post(
+        client, "/webhooks/elevenlabs/tools/transfer-to-human", json=_body(reason="wants human")
     )
     assert r.status_code == 200
     assert seen[0]["reason"] == "wants human"
+
+
+# --- auth -----------------------------------------------------------------
+
+
+async def test_missing_or_wrong_token_rejected_before_any_write(
+    client: AsyncClient, orgs: None, calls: list, db_session: AsyncSession
+) -> None:
+    for token in ("", "deadbeef", tool_token(ORG_B)):  # ORG_B's token can't act for agent_a
+        r = await _post(client, URL, json=_body(caller_id="+919844444444"), token=token)
+        assert r.status_code == 403
+        assert r.json()["reason"] == "bad_token"
+    assert calls == []
+    users = (await db_session.execute(select(User).where(User.org_id == ORG_A))).scalars().all()
+    assert users == []  # no customer row created by unauthenticated calls
+
+
+async def test_no_master_secret_fails_closed(
+    client: AsyncClient, orgs: None, calls: list, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    token = tool_token(ORG_A)
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", None)
+    r = await _post(client, URL, json=_body(), token=token)
+    assert r.status_code == 503
+    assert calls == []
+
+
+def test_tokens_differ_per_org(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", "m")
+    assert tool_token(ORG_A) != tool_token(ORG_B)
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", None)
+    assert tool_token(ORG_A) is None

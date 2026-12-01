@@ -168,6 +168,7 @@ async def test_sync_creates_agent_with_tool_ids() -> None:
         voice_id=None,
         language="hi",
         tool_webhook_base_url=HOOK,
+        tool_token="tok_org",
     )
 
     assert agent_id == "agent_new"
@@ -175,3 +176,111 @@ async def test_sync_creates_agent_with_tool_ids() -> None:
         "prompt"
     ]
     assert prompt["tool_ids"] == [f"t{i}" for i in range(len(_by_name()))]
+
+
+# --- step 5: tool-call auth wiring ----------------------------------------
+
+
+def test_agent_placeholder_carries_org_token() -> None:
+    payload = agent_manager._build_agent_payload("n", "p", None, None, tool_token="tok_org")
+    placeholders = payload["conversation_config"]["agent"]["dynamic_variables"][
+        "dynamic_variable_placeholders"
+    ]
+    assert placeholders["secret__veerox_tool_token"] == "tok_org"
+
+
+async def test_sync_with_tools_requires_token() -> None:
+    with pytest.raises(RuntimeError, match="TOOL_SECRET"):
+        await agent_manager.sync_agent(
+            api_key="k",
+            external_agent_id="a",
+            name="n",
+            system_prompt="p",
+            first_message=None,
+            voice_id=None,
+            language="hi",
+            tool_webhook_base_url=HOOK,
+            tool_token=None,
+        )
+
+
+@respx.mock
+async def test_upserted_tools_send_token_header_from_secret_variable() -> None:
+    respx.get(f"{BASE}/convai/tools").mock(
+        return_value=httpx.Response(200, json={"tools": [], "has_more": False})
+    )
+    create = respx.post(f"{BASE}/convai/tools").mock(
+        return_value=httpx.Response(200, json={"id": "t"})
+    )
+    respx.patch(f"{BASE}/convai/agents/a").mock(return_value=httpx.Response(200, json={}))
+    await agent_manager.sync_agent(
+        api_key="k",
+        external_agent_id="a",
+        name="n",
+        system_prompt="p",
+        first_message=None,
+        voice_id=None,
+        language="hi",
+        tool_webhook_base_url=HOOK,
+        tool_token="tok",
+    )
+    headers = json.loads(create.calls.last.request.content)["tool_config"]["api_schema"][
+        "request_headers"
+    ]
+    assert headers == {"X-Veerox-Tool-Token": {"variable_name": "secret__veerox_tool_token"}}
+
+
+@respx.mock
+async def test_outbound_call_passes_org_token(monkeypatch: pytest.MonkeyPatch) -> None:
+    import uuid
+    from types import SimpleNamespace
+
+    from apps.api.channels.voice.providers.elevenlabs.provider import ElevenLabsAgentsProvider
+    from apps.api.channels.voice.providers.elevenlabs.tool_registry import tool_token
+
+    monkeypatch.setattr(settings, "elevenlabs_agents_api_key", "k")
+    monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", "m")
+    route = respx.post(f"{BASE}/convai/twilio/outbound-call").mock(
+        return_value=httpx.Response(200, json={"success": True, "conversation_id": "c"})
+    )
+    org = SimpleNamespace(
+        id=uuid.uuid4(),
+        elevenlabs_api_key_encrypted=None,
+        elevenlabs_agent_id="a",
+        elevenlabs_phone_number_id="pn",
+        elevenlabs_telephony="twilio",
+    )
+    await ElevenLabsAgentsProvider(org=org).initiate_call(
+        to_e164="+91", answer_url="", org_id=org.id
+    )
+    sent = json.loads(route.calls.last.request.content)
+    variables = sent["conversation_initiation_client_data"]["dynamic_variables"]
+    assert variables["secret__veerox_tool_token"] == tool_token(org.id)
+
+
+async def test_post_call_fails_closed_without_secret(monkeypatch: pytest.MonkeyPatch) -> None:
+    from httpx import ASGITransport, AsyncClient
+    from fastapi import FastAPI
+
+    monkeypatch.setattr(settings, "elevenlabs_agents_webhook_secret", None)
+    app = FastAPI()
+    app.include_router(router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post("/webhooks/elevenlabs/post-call", json={"type": "post_call_transcription"})
+    assert r.status_code == 503
+
+
+async def test_post_call_bad_signature_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    from httpx import ASGITransport, AsyncClient
+    from fastapi import FastAPI
+
+    monkeypatch.setattr(settings, "elevenlabs_agents_webhook_secret", "whsec")
+    app = FastAPI()
+    app.include_router(router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        r = await c.post(
+            "/webhooks/elevenlabs/post-call",
+            json={},
+            headers={"ElevenLabs-Signature": "t=1,v0=bad"},
+        )
+    assert r.status_code == 403

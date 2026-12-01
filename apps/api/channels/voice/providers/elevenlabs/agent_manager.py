@@ -22,7 +22,9 @@ import structlog
 from apps.api.channels.voice.providers.elevenlabs import client as el_client
 from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
     DYNAMIC_VARIABLE_PLACEHOLDERS,
+    TOOL_TOKEN_VARIABLE,
     build_tool_configs,
+    tool_request_headers,
 )
 
 logger = structlog.get_logger(__name__)
@@ -44,6 +46,7 @@ def _build_agent_payload(
     voice_id: str | None,
     language: str = "hi",
     tool_ids: list[str] | None = None,
+    tool_token: str | None = None,
 ) -> dict[str, Any]:
     """Build the ElevenLabs agent create/update payload.
 
@@ -55,6 +58,11 @@ def _build_agent_payload(
     }
     if tool_ids is not None:
         prompt["tool_ids"] = list(tool_ids)
+    placeholders: dict[str, str] = dict(DYNAMIC_VARIABLE_PLACEHOLDERS)
+    if tool_token:
+        # The agent is per org, so its placeholder is that org's token —
+        # what inbound calls (no initiation data) authenticate tools with.
+        placeholders[TOOL_TOKEN_VARIABLE] = tool_token
 
     payload: dict[str, Any] = {
         "name": name,
@@ -64,9 +72,7 @@ def _build_agent_payload(
                 "language": language,
                 # Defaults for our per-call variables so inbound calls (no
                 # initiation data) still resolve every {{var}} tools reference.
-                "dynamic_variables": {
-                    "dynamic_variable_placeholders": dict(DYNAMIC_VARIABLE_PLACEHOLDERS),
-                },
+                "dynamic_variables": {"dynamic_variable_placeholders": placeholders},
             },
         },
     }
@@ -126,16 +132,20 @@ async def sync_agent(
     voice_id: str | None,
     language: str,
     tool_webhook_base_url: str | None,
-    tool_request_headers: dict[str, Any] | None = None,
+    tool_token: str | None = None,
 ) -> str:
     """Upsert tools, then create or update the ElevenLabs agent. Returns the external agent_id.
 
     With ``tool_webhook_base_url`` None the agent's tool list is left as it is.
+    ``tool_token`` is the org's tool-call token (``tool_registry.tool_token``);
+    tools are only attached when it is set, since without it every call fails.
     Raises on API failure.
     """
     tool_ids: list[str] | None = None
     if tool_webhook_base_url:
-        tool_ids = await upsert_tools(api_key, tool_webhook_base_url, tool_request_headers)
+        if not tool_token:
+            raise RuntimeError("ELEVENLABS_AGENTS_TOOL_SECRET is not set; tools can't authenticate")
+        tool_ids = await upsert_tools(api_key, tool_webhook_base_url, tool_request_headers())
 
     payload = _build_agent_payload(
         name=name,
@@ -144,6 +154,7 @@ async def sync_agent(
         voice_id=voice_id,
         language=language,
         tool_ids=tool_ids,
+        tool_token=tool_token,
     )
 
     if external_agent_id:

@@ -14,7 +14,12 @@ agent declares empty placeholders for them (``DYNAMIC_VARIABLE_PLACEHOLDERS``).
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from typing import Any
+from uuid import UUID
+
+from apps.api.config import settings
 
 # body property name → dynamic variable that fills it
 CONTEXT_FIELDS: dict[str, str] = {
@@ -34,6 +39,39 @@ DYNAMIC_VARIABLE_PLACEHOLDERS: dict[str, str] = {
     "campaign_target_id": "",
     "customer_phone": "",
 }
+
+# ---------------------------------------------------------------------------
+# Tool-call authentication
+# ---------------------------------------------------------------------------
+#
+# Tools are shared by every org in a workspace, so a single shared header
+# secret would let one org's leaked value authenticate as any other. Instead
+# each org gets its own token, HMAC(ELEVENLABS_AGENTS_TOOL_SECRET, org_id),
+# carried in a ``secret__`` dynamic variable (never shown to the LLM) that the
+# tool header references. The org's agent declares it as a placeholder
+# (inbound calls); outbound calls also pass it per call.
+
+TOOL_TOKEN_HEADER = "X-Veerox-Tool-Token"
+TOOL_TOKEN_VARIABLE = "secret__veerox_tool_token"
+
+
+def tool_token(org_id: UUID | str) -> str | None:
+    """This org's tool-call token, or None when no master secret is configured."""
+    secret = settings.elevenlabs_agents_tool_secret
+    if not secret:
+        return None
+    return hmac.new(secret.encode(), f"elevenlabs-tool:{org_id}".encode(), hashlib.sha256).hexdigest()
+
+
+def verify_tool_token(org_id: UUID, presented: str) -> bool:
+    expected = tool_token(org_id)
+    return bool(expected and presented) and hmac.compare_digest(expected, presented)
+
+
+def tool_request_headers() -> dict[str, Any]:
+    """Header ElevenLabs sends on every tool call, filled from the secret variable."""
+    return {TOOL_TOKEN_HEADER: {"variable_name": TOOL_TOKEN_VARIABLE}}
+
 
 # Handler kwargs only the server may set; stripped from model-supplied args.
 RESERVED_HANDLER_KWARGS = frozenset(

@@ -32,7 +32,10 @@ Removes the `voice_agents` table and all new nullable columns. Existing data is 
 |---|---|---|
 | `ELEVENLABS_AGENTS_ENABLED` | `false` | Master kill switch — `false` = existing pipeline, completely unchanged |
 | `ELEVENLABS_AGENTS_API_KEY` | `None` | Platform-level ElevenLabs API key for Agents (orgs can also bring their own) |
-| `ELEVENLABS_AGENTS_WEBHOOK_SECRET` | `None` | HMAC secret for verifying ElevenLabs post-call + tool webhooks |
+| `ELEVENLABS_AGENTS_WEBHOOK_SECRET` | `None` | Post-call webhook HMAC secret (copy it from the ElevenLabs webhook settings). Unset = post-call webhook refused (503) |
+| `ELEVENLABS_AGENTS_TOOL_SECRET` | `None` | Master secret for tool-call auth; each org's token = HMAC(secret, org_id), sent as `X-Veerox-Tool-Token`. Unset = every tool call refused (503) and Sync refuses |
+| `ELEVENLABS_AGENTS_PHONE_NUMBER_ID` | `None` | Platform-default ElevenLabs `phone_number_id` (orgs can pick their own on the ElevenLabs Agents page) |
+| `ELEVENLABS_AGENTS_TELEPHONY` | `twilio` | How the default number is connected: `twilio` or `sip_trunk` |
 
 Add these to Render **only when ready to test ElevenLabs Agents**. Not needed for existing voice to keep working.
 
@@ -154,17 +157,22 @@ ElevenLabs Agents (new, opt-in per org):
 
 ## To activate ElevenLabs Agents for an org (once Phase 6 done)
 
-1. Add to Render env vars:
+1. In ElevenLabs: import the calling number (Phone Numbers → Twilio or SIP trunk) and create a
+   post-call webhook pointing at `https://veeroxapi.onrender.com/webhooks/elevenlabs/post-call`;
+   copy its signing secret.
+2. Add to Render env vars (migrations run automatically on startup):
    ```
    ELEVENLABS_AGENTS_ENABLED=true
    ELEVENLABS_AGENTS_API_KEY=<your key>
-   ELEVENLABS_AGENTS_WEBHOOK_SECRET=<random secret>
+   ELEVENLABS_AGENTS_WEBHOOK_SECRET=<signing secret from step 1>
+   ELEVENLABS_AGENTS_TOOL_SECRET=<long random string, e.g. openssl rand -hex 32>
    ```
-2. Run the migration: `alembic upgrade head`
-3. Set `Org.voice_agent_provider = "elevenlabs_agents"` for the test org via the admin panel (Phase 6 UI) or directly in the DB.
-4. Create a `voice_agents` row for that org with a synced `external_agent_id`.
-5. Configure ElevenLabs to call `https://veeroxapi.onrender.com/webhooks/elevenlabs/post-call` as the post-call webhook.
-6. Place a test call.
+3. In Veerox → Calling → ElevenLabs Agents: pick the number under **Calling number**, create an
+   agent, attach a voice script, click **Sync to ElevenLabs** (creates/updates the tools and agent).
+4. Click **Enable ElevenLabs Agents** for the org.
+5. Place a test call from the Dial page.
+
+Rotating `ELEVENLABS_AGENTS_TOOL_SECRET` changes every org's token: re-sync each agent afterwards.
 
 ---
 
