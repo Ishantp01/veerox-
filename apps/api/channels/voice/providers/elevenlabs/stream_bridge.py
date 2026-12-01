@@ -33,6 +33,17 @@ criteria, script-authority rules) and sent as a per-call override, with the
 org's own greeting as the first message — only when the agent allows those
 overrides (set on Sync), so an agent synced before this never fails a call.
 Call duration is metered as ``voice_seconds`` like OpenAI calls.
+
+Filler gate (``_FillerGate``, ELEVENLABS_STREAM_FILLER_GATE): ElevenLabs decides
+interruptions server-side and its ``interruption_ignore_terms`` did not stop
+"Okay." / "अच्छा" from cutting the agent on live calls. The OpenAI pipeline's
+answer is to judge the caller's speech before letting it interrupt
+(turn_controller.BACKCHANNEL_WORDS + local_vad.LocalVAD). The bridge does the
+audio half of that before ElevenLabs hears anything: while the agent is
+speaking, caller speech is held; once it reaches ``_REAL_SPEECH_SECONDS`` it is
+released whole (a real interruption), a shorter burst is replaced with silence
+(a back-channel). During the agent's first turn the bar is higher so Plivo's
+"this call is now being recorded" announcement can't cut the greeting.
 """
 
 from __future__ import annotations
@@ -72,6 +83,11 @@ AUDIO_FORMAT = "ulaw_8000"
 _ULAW_BYTES_PER_SECOND = 8000
 _MAX_TAIL_WAIT_SECONDS = 10.0
 _POSTCALL_POLL_SECONDS = 10.0
+# Filler gate thresholds (see _FillerGate). Starting points to tune from elevenlabs_stream_gate logs.
+_REAL_SPEECH_SECONDS = 0.9  # held caller speech this long while the agent talks = a real interruption
+_GREETING_REAL_SPEECH_SECONDS = 2.5  # stricter during the agent's first turn (recording announcement)
+_BURST_END_SILENCE_SECONDS = 0.35  # this much quiet ends a held burst
+_MAX_HOLD_SECONDS = 4.0  # never hold longer than this
 _POSTCALL_MAX_WAIT_SECONDS = 300.0
 
 # Background post-call fetches; held so they aren't garbage-collected mid-run.
@@ -245,6 +261,82 @@ def answer_url(org_id: UUID | str, *, test_agent: str | None = None) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _silence(payload_b64: str) -> str:
+    """Same-length μ-law silence (0xFF) for a dropped frame, so ElevenLabs' audio clock keeps running."""
+    import base64  # noqa: PLC0415
+
+    try:
+        n = len(base64.b64decode(payload_b64))
+    except Exception:  # noqa: BLE001
+        n = 160
+    return base64.b64encode(b"\xff" * n).decode()
+
+
+class _FillerGate:
+    """Decides which caller frames ElevenLabs hears while the agent is speaking.
+
+    ``process`` returns the payloads to forward now (possibly none, possibly a
+    released backlog). Outside agent speech everything passes straight through.
+    """
+
+    def __init__(self) -> None:
+        from apps.api.channels.voice.local_vad import SPEECH_PROB, LocalVAD  # noqa: PLC0415
+
+        self._vad = LocalVAD()
+        self._speech_prob = SPEECH_PROB
+        self._held: list[str] = []
+        self._held_s = 0.0
+        self._voiced_s = 0.0
+        self._quiet_s = 0.0
+        self._passing = False  # a real interruption was released; pass until the agent stops
+        self.dropped_bursts = 0
+        self.released = 0
+
+    @staticmethod
+    def _seconds(payload_b64: str) -> float:
+        return (len(payload_b64) * 3 // 4) / _ULAW_BYTES_PER_SECOND
+
+    def _reset(self) -> None:
+        self._held, self._held_s, self._voiced_s, self._quiet_s = [], 0.0, 0.0, 0.0
+
+    def process(self, payload: str, *, agent_speaking: bool, first_turn: bool) -> list[str]:
+        self._vad.feed(payload)  # always, so the noise floor keeps adapting
+        if not agent_speaking:
+            out = self._held + [payload]  # the agent just stopped: what was held is the caller's turn
+            self._reset()
+            self._passing = False
+            return out
+        if self._passing:
+            return [payload]
+
+        seconds = self._seconds(payload)
+        voiced = self._vad.last_prob >= self._speech_prob
+        if not voiced and not self._held:
+            return [_silence(payload)]  # quiet line while the agent talks: nothing to judge
+
+        self._held.append(payload)
+        self._held_s += seconds
+        if voiced:
+            self._voiced_s += seconds
+            self._quiet_s = 0.0
+        else:
+            self._quiet_s += seconds
+
+        bar = _GREETING_REAL_SPEECH_SECONDS if first_turn else _REAL_SPEECH_SECONDS
+        if self._voiced_s >= bar:
+            out = self._held  # a real interruption: ElevenLabs hears it from its first syllable
+            self._reset()
+            self._passing = True
+            self.released += 1
+            return out
+        if self._quiet_s >= _BURST_END_SILENCE_SECONDS or self._held_s >= _MAX_HOLD_SECONDS:
+            out = [_silence(p) for p in self._held]  # a back-channel: ElevenLabs hears silence
+            self._reset()
+            self.dropped_bursts += 1
+            return out
+        return []
+
+
 @dataclass
 class _Bridge:
     call_uuid: str
@@ -258,6 +350,8 @@ class _Bridge:
     ended_by: str = ""  # "agent" | "caller" | "error"
     started_at: float = 0.0
     override: dict[str, Any] | None = None
+    agent_spoke: bool = False  # the agent has played audio at least once
+    first_turn_done: bool = False  # ... and finished that first turn
 
 
 async def _load_org(org_id: UUID) -> Any:
@@ -384,6 +478,15 @@ async def _record_call_seconds(bridge: _Bridge, seconds: float, log: Any) -> Non
 
 
 async def _caller_to_agent(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, log: Any) -> None:
+    gate = _FillerGate() if settings.elevenlabs_stream_filler_gate else None
+    try:
+        await _pump_caller(call_ws, agent_ws, bridge, gate, log)
+    finally:
+        if gate is not None:
+            log.info("elevenlabs_stream_gate", dropped_bursts=gate.dropped_bursts, released=gate.released)
+
+
+async def _pump_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, gate: Any, log: Any) -> None:
     while True:
         try:
             raw = await call_ws.receive_text()
@@ -397,8 +500,16 @@ async def _caller_to_agent(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
         event = msg.get("event")
         if event == "media":
             payload = (msg.get("media") or {}).get("payload")
-            if payload:
+            if not payload:
+                continue
+            if gate is None:
                 await agent_ws.send(json.dumps({"user_audio_chunk": payload}))
+                continue
+            speaking = time.monotonic() < bridge.playback_end
+            if bridge.agent_spoke and not speaking:
+                bridge.first_turn_done = True
+            for chunk in gate.process(payload, agent_speaking=speaking, first_turn=not bridge.first_turn_done):
+                await agent_ws.send(json.dumps({"user_audio_chunk": chunk}))
         elif event == "start":
             log.info("elevenlabs_stream_call_started", stream_id=(msg.get("start") or {}).get("streamId"))
         elif event == "stop":
@@ -426,6 +537,7 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
                 )
                 seconds = (len(payload) * 3 // 4) / _ULAW_BYTES_PER_SECOND
                 bridge.playback_end = max(bridge.playback_end, time.monotonic()) + seconds
+                bridge.agent_spoke = True
         elif kind == "interruption":
             await call_ws.send_text(json.dumps({"event": "clearAudio"}))
             bridge.playback_end = 0.0

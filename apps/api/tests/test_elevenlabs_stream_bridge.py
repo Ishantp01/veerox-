@@ -410,3 +410,76 @@ def test_sync_allows_per_call_prompt_and_greeting() -> None:
     ]
     assert agent_overrides["prompt"] == {"prompt": True}
     assert agent_overrides["first_message"] is True
+
+
+# --- filler gate (back-channels must not interrupt the agent) --------------
+
+import base64 as _b64
+
+_LOUD = _b64.b64encode(bytes([0x00, 0x80] * 80)).decode()  # 20 ms of loud speech-like audio
+_QUIET = _b64.b64encode(b"\xff" * 160).decode()  # 20 ms of silence
+
+
+def _frames(payload: str, seconds: float) -> list[str]:
+    return [payload] * int(round(seconds / 0.02))
+
+
+def _run(gate, frames: list[str], *, speaking: bool = True, first_turn: bool = False) -> list[str]:
+    out: list[str] = []
+    for f in frames:
+        out.extend(gate.process(f, agent_speaking=speaking, first_turn=first_turn))
+    return out
+
+
+def test_gate_passes_everything_when_agent_is_silent() -> None:
+    gate = stream_bridge._FillerGate()
+    frames = _frames(_LOUD, 0.3) + _frames(_QUIET, 0.2)
+    assert _run(gate, frames, speaking=False) == frames
+
+
+def test_gate_drops_a_short_okay_while_agent_speaks() -> None:
+    gate = stream_bridge._FillerGate()
+    frames = _frames(_QUIET, 0.2) + _frames(_LOUD, 0.4) + _frames(_QUIET, 0.5)  # "okay" ~0.4 s
+    out = _run(gate, frames)
+    assert len(out) == len(frames)  # timing preserved: one frame out per frame in
+    assert _LOUD not in out  # ElevenLabs never hears the "okay"
+    assert gate.dropped_bursts == 1 and gate.released == 0
+
+
+def test_gate_releases_a_real_interruption_from_its_first_syllable() -> None:
+    gate = stream_bridge._FillerGate()
+    lead = _frames(_QUIET, 0.1)
+    speech = _frames(_LOUD, 1.2)
+    out = _run(gate, lead + speech)
+    assert gate.released == 1
+    assert out.count(_LOUD) == len(speech)  # every syllable reaches ElevenLabs, in order
+    assert out[len(lead)] == _LOUD
+
+
+def test_gate_is_stricter_during_the_greeting() -> None:
+    gate = stream_bridge._FillerGate()
+    # ~1.6 s like "This call is now being recorded" over the first agent turn
+    out = _run(gate, _frames(_LOUD, 1.6) + _frames(_QUIET, 0.5), first_turn=True)
+    assert _LOUD not in out and gate.dropped_bursts == 1
+    gate2 = stream_bridge._FillerGate()
+    _run(gate2, _frames(_LOUD, 2.7), first_turn=True)
+    assert gate2.released == 1
+
+
+def test_gate_releases_held_audio_when_the_agent_stops() -> None:
+    gate = stream_bridge._FillerGate()
+    held = _run(gate, _frames(_LOUD, 0.3))  # caller starts while the agent is finishing
+    assert held == []
+    out = gate.process(_QUIET, agent_speaking=False, first_turn=False)
+    assert out.count(_LOUD) == 15  # nothing the caller said is lost
+
+
+def test_gate_can_be_turned_off(monkeypatch: pytest.MonkeyPatch, bridge_env) -> None:
+    monkeypatch.setattr(settings, "elevenlabs_stream_filler_gate", False)
+    agent = FakeAgent(end_after_pong=False)
+    bridge_env["use_agent"](agent)
+    with bridge_env["client"].websocket_connect(_ws_path()) as ws:
+        ws.send_text(json.dumps({"event": "media", "media": {"payload": _LOUD}}))
+        ws.receive_text()
+        ws.send_text(json.dumps({"event": "stop"}))
+    assert {"user_audio_chunk": _LOUD} in agent.sent

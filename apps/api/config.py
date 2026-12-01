@@ -495,6 +495,9 @@ class Settings(BaseSettings):
     elevenlabs_agents_phone_number_id: str | None = None  # ELEVENLABS_AGENTS_PHONE_NUMBER_ID
     # How that number is connected to ElevenLabs: "twilio" (native import) or "sip_trunk" (e.g. Plivo).
     elevenlabs_agents_telephony: Literal["twilio", "sip_trunk"] = "twilio"  # ELEVENLABS_AGENTS_TELEPHONY
+    # Plivo-through-Veerox bridge: while the agent is speaking, hold the caller's audio and drop short bursts
+    # ("ok", "haan", "theek hai") so ElevenLabs never treats them as an interruption. false = pass all audio.
+    elevenlabs_stream_filler_gate: bool = True  # ELEVENLABS_STREAM_FILLER_GATE
 
     # Public base URL (used for Plivo XML <Stream url=...> and Meta webhook registration)
     public_base_url: str = "https://api.example.com"
