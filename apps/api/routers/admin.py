@@ -55,7 +55,7 @@ from apps.api.config import settings
 from apps.api.core.plan_limits import enforce_plan_limit
 from apps.api.core.crypto import decrypt_secret, encrypt_secret, mask_secret
 from apps.api.core.llm import chat_completion
-from apps.api.core.phone import normalize_phone
+from apps.api.core.phone import normalize_phone, phone_problem
 from apps.api.core.template_scope import ensure_template_matches_number
 from apps.api.core.org_credentials import (
     resolve_meta_credentials,
@@ -4932,6 +4932,102 @@ async def sync_voice_agent(
         last_synced_at=agent.last_synced_at.isoformat() if agent.last_synced_at else None,
         script_id=str(agent.script_id) if agent.script_id else None,
         org_voice_provider=org_provider,
+    )
+
+
+class VoiceAgentTestCallIn(BaseModel):
+    to_phone: str
+
+
+class VoiceAgentTestCallOut(BaseModel):
+    status: str  # "queued"
+    conversation_id: str | None  # ElevenLabs conversation_id — the post-call webhook's key
+    call_sid: str | None
+
+
+@router.post(
+    "/voice-agents/{agent_id}/test-call",
+    response_model=VoiceAgentTestCallOut,
+    dependencies=[Depends(require_feature("calling"))],
+)
+@limiter.limit("5/minute")
+async def test_call_voice_agent(
+    request: Request,
+    agent_id: str,
+    payload: VoiceAgentTestCallIn,
+    db: DbDep,
+    org: RequestOrgDep,
+    member_scope: MemberScopeDep,
+    x_admin_token: str | None = Header(None),
+) -> VoiceAgentTestCallOut:
+    """Place one call with THIS agent, before the org is switched to ElevenLabs.
+
+    Uses the agent's own synced ElevenLabs agent (not necessarily the org
+    default) and the org's calling number. Same guards as a normal outbound
+    call (calling feature, plan minutes, pilot allowlist, rate limit); refused
+    while the global ELEVENLABS_AGENTS_ENABLED kill switch is off. The
+    transcript arrives through the post-call webhook like any other call.
+    """
+    if member_scope is not None:
+        raise HTTPException(status_code=403, detail="Only org admins can manage voice agents")
+    if not settings.elevenlabs_agents_enabled:
+        raise HTTPException(status_code=503, detail="ElevenLabs Agents is turned off (ELEVENLABS_AGENTS_ENABLED=false)")
+
+    from apps.api.channels.voice.providers.elevenlabs.provider import ElevenLabsAgentsProvider
+    from apps.api.db.models.voice_agent import VoiceAgent
+
+    try:
+        agent_uuid = UUID(agent_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail="Agent not found") from exc
+    agent = await db.get(VoiceAgent, agent_uuid)
+    if agent is None or agent.org_id != org:
+        raise HTTPException(status_code=404, detail="Agent not found")
+    if not agent.external_agent_id or agent.sync_status != "synced":
+        raise HTTPException(status_code=409, detail="Sync this agent to ElevenLabs before test-calling it")
+
+    await enforce_plan_limit(db, org, "call_minutes")
+    country_code = await _org_country_code(db, org)
+    to_phone = normalize_phone(payload.to_phone, country_code)
+    problem = phone_problem(to_phone, country_code)
+    if problem:
+        raise HTTPException(
+            status_code=422,
+            detail=f"That doesn't look like a valid phone number ({problem['digits_heard']} digits).",
+        )
+    try:
+        pilot.check_number_allowed(to_phone, what="call")
+    except pilot.PilotBlocked as exc:
+        raise HTTPException(
+            status_code=403, detail="That number is not on the allowlist; no call was placed."
+        ) from exc
+
+    org_record = await db.get(Org, org)
+    provider = ElevenLabsAgentsProvider(org=org_record, agent_id=agent.external_agent_id)
+    missing = provider.missing_configuration()
+    if missing:
+        raise HTTPException(
+            status_code=503, detail="ElevenLabs Agents is not set up: missing " + ", ".join(missing)
+        )
+
+    try:
+        result = await provider.initiate_call(to_e164=to_phone, answer_url="", org_id=org)
+    except httpx.HTTPError as exc:
+        logger.warning("voice_agent_test_call_failed", org_id=str(org), error_type=type(exc).__name__)
+        raise HTTPException(status_code=502, detail="ElevenLabs could not place the call") from exc
+    except RuntimeError as exc:  # ElevenLabs answered success:false
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    logger.info(
+        "voice_agent_test_call_placed",
+        org_id=str(org),
+        voice_agent_id=agent_id,
+        conversation_id=result.call_id,
+    )
+    return VoiceAgentTestCallOut(
+        status="queued",
+        conversation_id=result.call_id or None,
+        call_sid=(result.raw or {}).get("call_sid"),
     )
 
 

@@ -12,6 +12,7 @@ import { apiFetch } from "@/lib/api";
 import { voiceAgentQueryKeys } from "@/lib/query";
 import type {
   ElevenLabsNumberSettings,
+  VoiceAgentTestCallResult,
   VoiceAgent,
   VoiceAgentCreateInput,
   VoiceAgentUpdateInput,
@@ -103,5 +104,16 @@ export function useSetElevenLabsNumber() {
         body: JSON.stringify({ phone_number_id }),
       }),
     onSuccess: (data) => qc.setQueryData(voiceAgentQueryKeys.elevenLabsNumber(), data),
+  });
+}
+
+/** POST /admin/voice-agents/{id}/test-call — dial one number with this agent */
+export function useTestCallVoiceAgent() {
+  return useMutation<VoiceAgentTestCallResult, Error, { id: string; to_phone: string }>({
+    mutationFn: ({ id, to_phone }) =>
+      apiFetch<VoiceAgentTestCallResult>(`/admin/voice-agents/${id}/test-call`, {
+        method: "POST",
+        body: JSON.stringify({ to_phone }),
+      }),
   });
 }

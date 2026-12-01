@@ -54,15 +54,19 @@ class ElevenLabsAgentsProvider(VoiceProvider):
     on the Org row).  Falls back to the platform key (``settings.elevenlabs_agents_api_key``).
     """
 
-    def __init__(self, org: Any) -> None:
+    def __init__(self, org: Any, agent_id: str | None = None) -> None:
+        """``agent_id`` overrides the org's default agent (test calls of a specific agent)."""
         self._org = org
+        self._agent_id_override = agent_id
         self._api_key = self._resolve_api_key()
 
     def _resolve_api_key(self) -> str | None:
         return resolve_api_key(self._org)
 
     def _agent_id(self) -> str | None:
-        """External agent_id of the org's default agent (Org.elevenlabs_agent_id, set on sync)."""
+        """The override if given, else the org's default agent (Org.elevenlabs_agent_id, set on sync)."""
+        if self._agent_id_override:
+            return self._agent_id_override
         return getattr(self._org, "elevenlabs_agent_id", None) if self._org else None
 
     @property

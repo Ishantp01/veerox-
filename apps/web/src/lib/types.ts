@@ -996,3 +996,11 @@ export interface ElevenLabsNumberSettings {
   numbers: ElevenLabsPhoneNumber[];
   error: string | null;
 }
+
+/** POST /admin/voice-agents/{id}/test-call */
+export interface VoiceAgentTestCallResult {
+  status: "queued";
+  /** ElevenLabs conversation_id — matches the post-call transcript */
+  conversation_id: string | null;
+  call_sid: string | null;
+}

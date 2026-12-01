@@ -169,8 +169,11 @@ ElevenLabs Agents (new, opt-in per org):
    ```
 3. In Veerox → Calling → ElevenLabs Agents: pick the number under **Calling number**, create an
    agent, attach a voice script, click **Sync to ElevenLabs** (creates/updates the tools and agent).
-4. Click **Enable ElevenLabs Agents** for the org.
-5. Place a test call from the Dial page.
+4. On the agent card, enter your own number under **Test call** and click **Call me**. The
+   transcript lands in Conversations after the call; check the tool actions (lead, WhatsApp,
+   booking) happened. Works before the org is switched over.
+5. When happy, a platform admin clicks **Enable ElevenLabs Agents** for the org; from then on
+   calls from the Dial page use ElevenLabs.
 
 Rotating `ELEVENLABS_AGENTS_TOOL_SECRET` changes every org's token: re-sync each agent afterwards.
 

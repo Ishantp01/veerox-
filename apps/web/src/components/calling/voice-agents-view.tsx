@@ -15,6 +15,7 @@ import {
   useSetVoiceProvider,
   useElevenLabsNumber,
   useSetElevenLabsNumber,
+  useTestCallVoiceAgent,
 } from "@/lib/hooks/useVoiceAgents";
 import { useAuth } from "@/lib/auth-context";
 import { useScripts } from "@/lib/hooks/useScripts";
@@ -180,7 +181,59 @@ function AgentCard({ agent }: { agent: VoiceAgent }) {
           </div>
         </CardContent>
       )}
+
+      {syncAgent.error ? (
+        <CardContent>
+          <p className="text-sm text-red-500">{syncAgent.error.message}</p>
+        </CardContent>
+      ) : null}
+
+      <TestCallPanel agent={agent} />
     </Card>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Test call — dial one number with this agent before switching the org over
+// ---------------------------------------------------------------------------
+function TestCallPanel({ agent }: { agent: VoiceAgent }) {
+  const [phone, setPhone] = useState("");
+  const testCall = useTestCallVoiceAgent();
+  const synced = agent.sync_status === "synced" && !!agent.external_agent_id;
+
+  return (
+    <CardContent className="flex flex-col gap-2 border-t border-slate-100 pt-4 dark:border-slate-800">
+      <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+        <div className="flex flex-1 flex-col gap-1.5">
+          <Label htmlFor={`test-phone-${agent.id}`}>Test call</Label>
+          <Input
+            id={`test-phone-${agent.id}`}
+            value={phone}
+            inputMode="tel"
+            placeholder="Your phone number, e.g. 98765 43210"
+            onChange={(e) => setPhone(e.target.value)}
+            disabled={!synced}
+          />
+        </div>
+        <Button
+          size="sm"
+          onClick={() => testCall.mutate({ id: agent.id, to_phone: phone.trim() })}
+          disabled={!synced || !phone.trim() || testCall.isPending}
+        >
+          {testCall.isPending ? <Spinner size={14} /> : <Phone size={13} />}
+          Call me
+        </Button>
+      </div>
+      {!synced ? (
+        <p className="text-xs text-slate-400">Sync this agent to ElevenLabs to enable test calls.</p>
+      ) : null}
+      {testCall.data ? (
+        <p className="text-sm text-emerald-600 dark:text-emerald-400">
+          Calling now. The transcript will appear in Conversations after the call ends.
+        </p>
+      ) : null}
+      {testCall.error ? <p className="text-sm text-red-500">{testCall.error.message}</p> : null}
+    </CardContent>
   );
 }
 
