@@ -1291,18 +1291,18 @@ async def test_initiate_ai_call_on_voice_own_number_is_deferred(
     monkeypatch.setattr(tools, "_dial_self_after_hangup", _fake_dial)
     monkeypatch.setattr(tools, "_place_ai_call", _unexpected_place)
     await _seed_org(db_session)
-    user = User(org_id=ORG_ID, phone="+910000000099", name="Caller")
+    user = User(org_id=ORG_ID, phone="+919000000099", name="Caller")
     db_session.add(user)
     await db_session.commit()
 
-    for phone in (None, "+91 00000 00099"):
+    for phone in (None, "+91 90000 00099"):
         result = await initiate_ai_call(
             db_session, phone=phone, user_id=user.id, org_id=ORG_ID, channel="voice"
         )
         assert result["status"] == "ok"
         assert result["scheduled"] is True
     await asyncio.sleep(0)
-    assert scheduled == ["+910000000099", "+910000000099"]
+    assert scheduled == ["+919000000099", "+919000000099"]
 
 
 async def test_initiate_ai_call_passes_org_preferred_provider(
