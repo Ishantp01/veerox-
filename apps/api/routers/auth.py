@@ -26,6 +26,7 @@ from apps.api.channels.email import templates as email_templates
 from apps.api.channels.voice import failover as voice_failover
 from apps.api.channels.voice.org_numbers import get_default_numbers, replace_org_phone_numbers
 from apps.api.channels.voice.plivo_provisioning import fire_and_forget_register_org_plivo_numbers
+from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs
 from apps.api.channels.whatsapp.webhook_registration import fire_and_forget_register_org_webhook
 from apps.api.config import settings
 from apps.api.core.crypto import encrypt_secret
@@ -38,6 +39,7 @@ from apps.api.core.sessions import create_session, delete_session, invalidate_us
 from apps.api.db.models.account_user import AccountUser
 from apps.api.db.models.org import CONVERSATION_MODES, Org
 from apps.api.db.models.org_membership import OrgMembership
+from apps.api.db.models.script import Script
 from apps.api.db.session import AsyncSessionLocal
 from apps.api.deps import CurrentOrgDep, CurrentUserDep, DbDep, RedisDep, verify_platform_admin
 from apps.api.rate_limit import limiter
@@ -167,6 +169,10 @@ async def provision_org(
         )
     if payload.openai_api_key:
         org.openai_api_key_encrypted = encrypt_secret(payload.openai_api_key.strip())
+    if payload.elevenlabs_api_key:
+        org.elevenlabs_api_key_encrypted = encrypt_secret(payload.elevenlabs_api_key.strip())
+    if payload.voice_greeting and payload.voice_greeting.strip():
+        org.voice_greeting = payload.voice_greeting.strip()
     db.add(org)
     try:
         await db.flush()
@@ -177,6 +183,17 @@ async def provision_org(
         await db.rollback()
         raise HTTPException(
             status_code=409, detail="One of these numbers is already assigned to another org."
+        )
+
+    if payload.voice_script and payload.voice_script.strip():
+        db.add(
+            Script(
+                org_id=org.id,
+                name="Default voice script",
+                content=payload.voice_script.strip(),
+                channel="voice",
+                is_default=True,
+            )
         )
 
     login_token = generate_login_token()
@@ -223,7 +240,16 @@ async def provision_org(
         # credentials configured yet.
         logger.warning("provision_org_sms_failed", mobile=payload.mobile, error=str(exc))
 
+    voice_setup = voice_setup_error = None
+    if payload.elevenlabs_api_key:
+        voice_setup_error = await enable_elevenlabs(
+            db, org.id, voice_id=(payload.elevenlabs_voice_id or "").strip() or None
+        )
+        voice_setup = "failed" if voice_setup_error else "ready"
+
     return ProvisionOrgOut(
+        voice_setup=voice_setup,
+        voice_setup_error=voice_setup_error,
         org_id=org.id,
         account_user_id=account_user.id,
         email=account_user.email,

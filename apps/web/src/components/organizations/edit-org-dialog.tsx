@@ -52,6 +52,7 @@ const EMPTY_CREDENTIALS = {
   metaBusinessAccountId: "",
   metaVerifyToken: "",
   openaiApiKey: "",
+  elevenlabsApiKey: "",
 };
 
 function formFromOrg(org: AdminOrg): EditOrgForm {
@@ -168,14 +169,23 @@ export function EditOrgDialog({ org }: { org: AdminOrg }) {
         meta_whatsapp_business_account_id: credentials.metaBusinessAccountId.trim() || undefined,
         meta_verify_token: credentials.metaVerifyToken.trim() || undefined,
         openai_api_key: credentials.openaiApiKey.trim() || undefined,
+        elevenlabs_api_key: credentials.elevenlabsApiKey.trim() || undefined,
         enabled_features: enabledFeatures,
         max_team_members: maxTeamMembers.trim() ? Number(maxTeamMembers) : null,
         conversation_mode: conversationMode,
         conversation_voice_mode: conversationVoiceMode,
       },
       {
-        onSuccess: () => {
-          toast({ title: "Organization updated", variant: "success" });
+        onSuccess: (res) => {
+          if (res.voice_setup === "failed") {
+            toast({
+              title: "Organization updated, but voice setup failed",
+              description: res.voice_setup_error ?? undefined,
+              variant: "error",
+            });
+          } else {
+            toast({ title: "Organization updated", variant: "success" });
+          }
           handleClose(false);
         },
         onError: (err) =>
@@ -481,6 +491,27 @@ export function EditOrgDialog({ org }: { org: AdminOrg }) {
                           setCredentials((c) => ({ ...c, metaVerifyToken: e.target.value }))
                         }
                       />
+                    </div>
+                  </section>
+
+                  <section className="flex flex-col gap-3 rounded-md border border-slate-200 p-3 dark:border-slate-700">
+                    <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                      ElevenLabs voice agent
+                    </p>
+                    <div>
+                      <Label htmlFor="edit-elevenlabs-api-key">API key</Label>
+                      <Input
+                        id="edit-elevenlabs-api-key"
+                        type="password"
+                        value={credentials.elevenlabsApiKey}
+                        onChange={(e) =>
+                          setCredentials((c) => ({ ...c, elevenlabsApiKey: e.target.value }))
+                        }
+                        placeholder="Leave blank to keep the current setup"
+                      />
+                      <p className="mt-1 text-xs text-slate-400">
+                        Saving a key sets up the voice agent and moves this org&apos;s calls to it.
+                      </p>
                     </div>
                   </section>
 

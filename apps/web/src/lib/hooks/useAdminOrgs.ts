@@ -76,6 +76,11 @@ export interface ProvisionOrgInput {
   // addition to, if changed later) PUT /admin/settings/openai-key. Left
   // unset, the org bills against the platform's shared key.
   openai_api_key?: string;
+  // Saving an ElevenLabs key sets up the voice agent right away.
+  elevenlabs_api_key?: string;
+  elevenlabs_voice_id?: string;
+  voice_script?: string;
+  voice_greeting?: string;
   // Optional — restricts the org to a subset of features and/or caps its
   // team size from the start. Omit both for unrestricted/unlimited.
   enabled_features?: string[] | null;
@@ -91,6 +96,8 @@ export interface ProvisionOrgResult {
   login_token: string;
   // True when the login token was also SMS'd to the mobile number.
   sms_sent: boolean;
+  voice_setup?: "ready" | "failed" | null;
+  voice_setup_error?: string | null;
 }
 
 /** POST /auth/provision-org → ProvisionOrgResult (platform-admin only) */
@@ -154,6 +161,8 @@ export interface UpdateOrgInput {
   // Omitted = leave the org's current stored key (or platform-shared
   // fallback) untouched; present = replace it.
   openai_api_key?: string;
+  // Present = save it and (re)run the ElevenLabs voice setup.
+  elevenlabs_api_key?: string;
   // Omitted = leave the org's current restriction/cap untouched; an
   // explicit value (including null, to clear it) replaces it.
   enabled_features?: string[] | null;
@@ -171,7 +180,11 @@ export interface UpdateOrgInput {
  */
 export function useUpdateOrgAdmin() {
   const queryClient = useQueryClient();
-  return useMutation<AdminOrg, Error, UpdateOrgInput>({
+  return useMutation<
+    AdminOrg & { voice_setup?: "ready" | "failed" | null; voice_setup_error?: string | null },
+    Error,
+    UpdateOrgInput
+  >({
     mutationFn: ({ orgId, ...body }) =>
       apiFetch<AdminOrg>(`/billing/orgs/${orgId}`, { method: "PATCH", body: JSON.stringify(body) }),
     onSuccess: () => {

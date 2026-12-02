@@ -47,6 +47,9 @@ class OrgAdminOut(BaseModel):
     conversation_mode: str = "strict_script"
     # "off" | "shadow" | "live" — see Org.conversation_voice_mode.
     conversation_voice_mode: str = "shadow"
+    # Set only on a PATCH that carried an ElevenLabs key: "ready" or "failed".
+    voice_setup: str | None = None
+    voice_setup_error: str | None = None
 
 
 class OrgUpdateIn(BaseModel):
@@ -93,6 +96,8 @@ class OrgUpdateIn(BaseModel):
     # sets at creation and PUT /admin/settings/openai-key lets the org set
     # for itself (see core/org_openai_key.py::resolve_openai_api_key).
     openai_api_key: str | None = None
+    # Present = save it and (re)run the one-step ElevenLabs voice setup.
+    elevenlabs_api_key: str | None = None
     # Omitted = leave the org's current restriction untouched; an explicit
     # list (including []) replaces it; explicit null clears any restriction
     # back to "unrestricted" — see OrgAdminOut.enabled_features.

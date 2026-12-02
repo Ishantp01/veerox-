@@ -26,6 +26,7 @@ from sqlalchemy.orm import selectinload
 
 from apps.api.channels.voice.org_numbers import replace_org_phone_numbers
 from apps.api.channels.voice.plivo_provisioning import fire_and_forget_register_org_plivo_numbers
+from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs
 from apps.api.channels.whatsapp.webhook_registration import fire_and_forget_register_org_webhook
 from apps.api.core.conversation.builder import add_audit as add_conversation_audit
 from apps.api.core.crypto import encrypt_secret
@@ -225,6 +226,7 @@ async def update_org(
         "meta_whatsapp_business_account_id",
         "meta_verify_token",
         "openai_api_key",
+        "elevenlabs_api_key",
     ):
         fields.pop(key, None)
 
@@ -250,6 +252,8 @@ async def update_org(
 
     if payload.openai_api_key:
         org_row.openai_api_key_encrypted = encrypt_secret(payload.openai_api_key.strip())
+    if payload.elevenlabs_api_key:
+        org_row.elevenlabs_api_key_encrypted = encrypt_secret(payload.elevenlabs_api_key.strip())
 
     if fields.get("conversation_mode") is None:
         fields.pop("conversation_mode", None)  # NOT NULL column — null means "leave as is"
@@ -332,6 +336,11 @@ async def update_org(
     if meta_creds_changed:
         fire_and_forget_register_org_webhook(org_row.id)
 
+    voice_setup = voice_setup_error = None
+    if payload.elevenlabs_api_key:
+        voice_setup_error = await enable_elevenlabs(db, org_row.id)
+        voice_setup = "failed" if voice_setup_error else "ready"
+
     result = await db.execute(
         select(Org).options(selectinload(Org.phone_numbers)).where(Org.id == org_row.id)
     )
@@ -340,13 +349,15 @@ async def update_org(
     seat_count = await _team_member_count(db, org_row.id)
     admin_email, admin_name, admin_mobile = await _load_org_admin_contact(db, org_row.id)
 
-    return _org_admin_out(
+    out = _org_admin_out(
         org_row,
         seat_count=seat_count,
         admin_email=admin_email,
         admin_name=admin_name,
         admin_mobile=admin_mobile,
     )
+    out.voice_setup, out.voice_setup_error = voice_setup, voice_setup_error
+    return out
 
 
 _CALLING_NUMBERS_CELL_LIMIT = 5

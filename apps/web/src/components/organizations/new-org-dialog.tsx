@@ -39,6 +39,10 @@ const EMPTY_CREDENTIALS = {
   metaBusinessAccountId: "",
   metaVerifyToken: "",
   openaiApiKey: "",
+  elevenlabsApiKey: "",
+  elevenlabsVoiceId: "",
+  voiceScript: "",
+  voiceGreeting: "",
 };
 
 const orgSchema = z.object({
@@ -131,6 +135,10 @@ export function NewOrgDialog() {
         meta_whatsapp_business_account_id: credentials.metaBusinessAccountId.trim() || undefined,
         meta_verify_token: credentials.metaVerifyToken.trim() || undefined,
         openai_api_key: credentials.openaiApiKey.trim() || undefined,
+        elevenlabs_api_key: credentials.elevenlabsApiKey.trim() || undefined,
+        elevenlabs_voice_id: credentials.elevenlabsVoiceId.trim() || undefined,
+        voice_script: credentials.voiceScript.trim() || undefined,
+        voice_greeting: credentials.voiceGreeting.trim() || undefined,
         enabled_features: enabledFeatures,
         max_team_members: maxTeamMembers.trim() ? Number(maxTeamMembers) : undefined,
       },
@@ -212,6 +220,17 @@ export function NewOrgDialog() {
                   {result.login_token}
                 </code>
               </div>
+              {result.voice_setup === "ready" && (
+                <p className="text-xs text-emerald-600 dark:text-emerald-400">
+                  ElevenLabs voice agent is ready.
+                </p>
+              )}
+              {result.voice_setup === "failed" && (
+                <p className="text-xs text-red-600">
+                  Voice setup failed: {result.voice_setup_error}. Fix it, then enter the ElevenLabs
+                  key again from Edit organization.
+                </p>
+              )}
               {issueLicense.isSuccess && (
                 <p className="text-xs text-emerald-600 dark:text-emerald-400">
                   License issued — active for {licenseDays} days.
@@ -498,6 +517,64 @@ export function NewOrgDialog() {
                           Pick any string — this org&apos;s Meta App webhook gets registered against it
                           automatically once saved.
                         </p>
+                      </div>
+                    </section>
+
+                    {/* ElevenLabs: saving a key sets up the voice agent at creation. */}
+                    <section className="flex flex-col gap-3 rounded-md border border-slate-200 p-3 dark:border-slate-700">
+                      <p className="text-xs font-semibold uppercase tracking-wide text-slate-500">
+                        ElevenLabs voice agent
+                      </p>
+                      <p className="text-xs text-slate-500">
+                        Enter a key to start the voice agent automatically. Needs the Plivo number,
+                        Auth ID and Auth token above.
+                      </p>
+                      <div>
+                        <Label htmlFor="elevenlabs-api-key">API key</Label>
+                        <Input
+                          id="elevenlabs-api-key"
+                          type="password"
+                          value={credentials.elevenlabsApiKey}
+                          onChange={(e) =>
+                            setCredentials((c) => ({ ...c, elevenlabsApiKey: e.target.value }))
+                          }
+                          placeholder=""
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor="elevenlabs-voice-id">Voice ID</Label>
+                        <Input
+                          id="elevenlabs-voice-id"
+                          value={credentials.elevenlabsVoiceId}
+                          onChange={(e) =>
+                            setCredentials((c) => ({ ...c, elevenlabsVoiceId: e.target.value }))
+                          }
+                          placeholder="Optional"
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor="voice-greeting">Greeting</Label>
+                        <Input
+                          id="voice-greeting"
+                          value={credentials.voiceGreeting}
+                          onChange={(e) =>
+                            setCredentials((c) => ({ ...c, voiceGreeting: e.target.value }))
+                          }
+                          placeholder="Optional"
+                        />
+                      </div>
+                      <div>
+                        <Label htmlFor="voice-script">Voice script</Label>
+                        <textarea
+                          id="voice-script"
+                          rows={5}
+                          className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-sm dark:border-slate-700"
+                          value={credentials.voiceScript}
+                          onChange={(e) =>
+                            setCredentials((c) => ({ ...c, voiceScript: e.target.value }))
+                          }
+                          placeholder="Optional. Can be added later from Scripts."
+                        />
                       </div>
                     </section>
 

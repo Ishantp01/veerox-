@@ -120,6 +120,14 @@ class ProvisionOrgIn(BaseModel):
     # core/org_openai_key.py::resolve_openai_api_key).
     openai_api_key: str | None = None
 
+    # Optional: saving an ElevenLabs key sets up the org's ElevenLabs voice
+    # agent right away (providers/elevenlabs/onboarding.py). Needs Plivo
+    # credentials and a Plivo number. Script and greeting are optional.
+    elevenlabs_api_key: str | None = None
+    elevenlabs_voice_id: str | None = None
+    voice_script: str | None = None
+    voice_greeting: str | None = Field(default=None, max_length=500)
+
     # Optional — restricts this org to a subset of AVAILABLE_ORG_FEATURES
     # from the start (unset = unrestricted) and/or caps its team size (unset
     # = unlimited). Both are editable later via PATCH /billing/orgs/{id} —
@@ -154,3 +162,6 @@ class ProvisionOrgOut(BaseModel):
     # True when the login token was also SMS'd to `mobile` successfully;
     # False means the SMS failed and the token above is the only copy.
     sms_sent: bool
+    # None = no ElevenLabs key was given; otherwise "ready" or "failed".
+    voice_setup: str | None = None
+    voice_setup_error: str | None = None
