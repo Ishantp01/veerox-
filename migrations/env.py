@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from logging.config import fileConfig
 
 from alembic import context
@@ -14,7 +15,10 @@ import apps.api.db.models  # noqa: F401 — side-effect import registers all ORM
  
 config = context.config
 
-if config.config_file_name is not None:
+# Only for the alembic CLI. The API also runs migrations at startup, after it has
+# set up its own logging; fileConfig would replace those handlers (and the privacy
+# redaction on them) and disable every existing logger.
+if config.config_file_name is not None and not logging.getLogger().handlers:
     fileConfig(config.config_file_name)
 
 target_metadata = Base.metadata
