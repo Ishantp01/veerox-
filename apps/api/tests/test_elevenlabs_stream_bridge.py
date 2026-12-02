@@ -530,3 +530,21 @@ async def test_guidance_goes_to_the_agent_as_background_context(monkeypatch: pyt
     await stream_bridge._advise(bridge, "busy abhi", stream_bridge.logger)
 
     assert sent == [{"type": "contextual_update", "text": "guide: busy abhi"}]
+
+
+async def test_failed_agent_read_is_retried_then_uses_the_last_good_one(monkeypatch: pytest.MonkeyPatch) -> None:
+    answers: list[Any] = [RuntimeError("down"), {"id": 1}, RuntimeError("down"), RuntimeError("down")]
+
+    async def get_agent(api_key, agent_id):
+        answer = answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(stream_bridge.el_client, "get_agent", get_agent)
+    monkeypatch.setattr(stream_bridge, "_agent_settings", {})
+    read = stream_bridge._safe_get_agent
+
+    assert await read("k", "a", stream_bridge.logger) == {"id": 1}  # second attempt
+    assert await read("k", "a", stream_bridge.logger) == {"id": 1}  # both fail: remembered
+    assert answers == []

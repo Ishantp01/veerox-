@@ -4868,12 +4868,13 @@ async def sync_voice_agent(
     if not settings.elevenlabs_agents_tool_secret:
         raise HTTPException(status_code=503, detail="ELEVENLABS_AGENTS_TOOL_SECRET not configured")
 
-    # Resolve script content.
-    script_text = ""
-    if agent.script_id:
-        script = await db.get(Script, agent.script_id)
-        if script:
-            script_text = script.content
+    # The agent's own script, else the org's default: the stored prompt is what a call
+    # falls back to if it can't send its own instructions.
+    from apps.api.channels.voice.providers.elevenlabs.onboarding import default_voice_script
+
+    script = await db.get(Script, agent.script_id) if agent.script_id else None
+    script = script or await default_voice_script(db, org)
+    script_text = script.content if script else ""
 
     tool_webhook_base = f"{settings.public_base_url.rstrip('/')}/webhooks/elevenlabs/tools"
 

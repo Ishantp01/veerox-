@@ -29,14 +29,14 @@ from apps.api.db.models.voice_agent import VoiceAgent
 
 logger = structlog.get_logger(__name__)
 
-# Only the agent's stored prompt: every call overrides it with the org's real
-# instructions and default voice script (stream_bridge.call_overrides).
+# The agent's stored prompt only matters if a call can't send its own
+# instructions (stream_bridge.call_overrides). It is the org's default voice
+# script; this line is for an org that has none.
 FALLBACK_PROMPT = "You are a polite phone assistant. Help the caller briefly and clearly."
 
 
-async def set_default_voice_script(db: AsyncSession, org_id: UUID, content: str) -> None:
-    """Write the org's default voice script, creating it if there is none (no commit)."""
-    script = (
+async def default_voice_script(db: AsyncSession, org_id: UUID) -> Script | None:
+    return (
         await db.execute(
             select(Script)
             .where(Script.org_id == org_id, Script.channel == "voice", Script.is_default.is_(True))
@@ -44,6 +44,11 @@ async def set_default_voice_script(db: AsyncSession, org_id: UUID, content: str)
             .limit(1)
         )
     ).scalar_one_or_none()
+
+
+async def set_default_voice_script(db: AsyncSession, org_id: UUID, content: str) -> None:
+    """Write the org's default voice script, creating it if there is none (no commit)."""
+    script = await default_voice_script(db, org_id)
     if script is None:
         db.add(
             Script(
@@ -109,6 +114,7 @@ async def enable_elevenlabs(
         agent.script_id = None  # a script picked on the agent would win over the default
 
     script = await db.get(Script, agent.script_id) if agent.script_id else None
+    script = script or await default_voice_script(db, org_id)
     sync = {
         "api_key": api_key,
         "name": agent.name,

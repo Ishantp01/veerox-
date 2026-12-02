@@ -99,7 +99,10 @@ async def test_create_org_with_key_starts_voice_agent(client, monkeypatch: pytes
     from apps.api.routers import auth as auth_module
     from apps.api.tests.test_auth_endpoints import ADMIN_HEADERS
 
+    calls: list[dict] = []
+
     async def fake_sync(**kwargs: object) -> str:
+        calls.append(kwargs)
         return "agent_new"
 
     monkeypatch.setattr(onboarding, "sync_agent", fake_sync)
@@ -128,6 +131,7 @@ async def test_create_org_with_key_starts_voice_agent(client, monkeypatch: pytes
 
     assert response.status_code == 201, response.text
     assert response.json()["voice_setup"] == "ready"
+    assert calls[0]["system_prompt"] == "Greet and help."  # the stored fallback is the real script
 
 
 async def test_owner_agent_is_set_up_once_from_the_env_key(

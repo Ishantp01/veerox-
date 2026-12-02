@@ -681,12 +681,22 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
     bridge.ended_by = bridge.ended_by or "agent"
 
 
+# Last settings read per agent, so one failed read doesn't drop the call's instructions.
+_agent_settings: dict[str, dict[str, Any]] = {}
+
+
 async def _safe_get_agent(api_key: str, agent_id: str, log: Any) -> dict[str, Any] | None:
-    try:
-        return await el_client.get_agent(api_key, agent_id)
-    except Exception:  # noqa: BLE001 — without it we just skip the per-call overrides
-        log.warning("elevenlabs_stream_get_agent_failed", exc_info=True)
-        return None
+    for attempt in (1, 2):
+        try:
+            agent = await el_client.get_agent(api_key, agent_id)
+        except Exception:  # noqa: BLE001
+            log.warning("elevenlabs_stream_get_agent_failed", attempt=attempt, exc_info=True)
+            continue
+        if agent:
+            _agent_settings[agent_id] = agent
+        return agent
+    # Never read: skip the overrides (the call then runs on the agent's stored prompt).
+    return _agent_settings.get(agent_id)
 
 
 async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
