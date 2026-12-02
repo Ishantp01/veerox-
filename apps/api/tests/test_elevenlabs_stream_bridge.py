@@ -507,3 +507,26 @@ def test_transcript_events_become_live_lines() -> None:
         {"type": "agent_response_correction", "agent_response_correction_event": {"corrected_agent_response": "Nam"}}
     ) == ("correction", "Nam")
     assert line({"type": "audio"}) is None
+
+
+async def test_guidance_goes_to_the_agent_as_background_context(monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.core.conversation import voice_decision
+
+    sent: list[dict[str, Any]] = []
+
+    class Socket:
+        async def send(self, raw: str) -> None:
+            sent.append(json.loads(raw))
+
+    async def advise(org_id, user_id, conversation_id, text):
+        return f"guide: {text}"
+
+    monkeypatch.setattr(voice_decision, "advise_external_agent", advise)
+    bridge = stream_bridge._Bridge(
+        call_uuid="c", org_id=uuid.uuid4(), agent_id="a", api_key="k", caller="+91", campaign_target_id=""
+    )
+    bridge.agent_ws, bridge.ids = Socket(), (uuid.uuid4(), uuid.uuid4())
+
+    await stream_bridge._advise(bridge, "busy abhi", stream_bridge.logger)
+
+    assert sent == [{"type": "contextual_update", "text": "guide: busy abhi"}]

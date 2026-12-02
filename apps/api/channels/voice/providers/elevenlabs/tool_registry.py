@@ -164,6 +164,9 @@ def _function_schemas() -> list[dict[str, Any]]:
         fn = definition.get("function", definition)
         if fn["name"] not in EXCLUDED_TOOLS:
             out.append(fn)
+    from apps.api.channels.voice.adapter import RECORDING_CONSENT_TOOL  # noqa: PLC0415
+
+    out.append(RECORDING_CONSENT_TOOL)  # refused server-side unless the org's policy asks for consent
     if whatsapp_trigger.is_enabled():  # same condition as the OpenAI voice path
         out.append(whatsapp_trigger.SEND_WHATSAPP_DETAILS_TOOL)
     return out

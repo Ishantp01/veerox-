@@ -21,6 +21,7 @@ from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
 from apps.api.config import settings
 from apps.api.core.tools import DISPATCH_TABLE
 from apps.api.db.models import Org, User
+from apps.api.db.models.conversation import Conversation
 from apps.api.routers import elevenlabs_webhooks
 
 ORG_A = uuid.uuid4()
@@ -227,3 +228,32 @@ def test_tokens_differ_per_org(monkeypatch: pytest.MonkeyPatch) -> None:
     assert tool_token(ORG_A) != tool_token(ORG_B)
     monkeypatch.setattr(settings, "elevenlabs_agents_tool_secret", None)
     assert tool_token(ORG_A) is None
+
+
+async def test_consent_is_refused_unless_the_org_asks_for_it_and_handoff_gets_the_conversation(
+    client: AsyncClient, orgs: None, calls: list, db_session: AsyncSession
+) -> None:
+    user = User(org_id=ORG_A, phone="+919800000001")
+    db_session.add(user)
+    await db_session.flush()
+    conversation = Conversation(
+        org_id=ORG_A, user_id=user.id, channel="voice", external_conversation_id="conv_live"
+    )
+    db_session.add(conversation)
+    await db_session.commit()
+    body = _body(customer_phone="+919800000001", el_conversation_id="conv_live")
+
+    await _post(client, URL, json=body)
+    assert calls[-1]["conversation_id"] == conversation.id
+
+    url = "/webhooks/elevenlabs/tools/recording-consent"
+    r = await _post(client, url, json={**body, "granted": True})
+    assert r.json()["reason"] == "consent_not_requested_for_this_call"
+
+    org = await db_session.get(Org, ORG_A)
+    org.voice_compliance = {"recording_mode": "consent"}
+    await db_session.commit()
+    r = await _post(client, url, json={**body, "granted": False})
+    assert r.json() == {"status": "ok", "recording": "not_recording"}
+    await db_session.refresh(conversation)
+    assert conversation.tags == ["recording:declined"]

@@ -70,6 +70,7 @@ from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
     TOOL_TOKEN_VARIABLE,
     tool_token,
 )
+from apps.api.channels.voice import capacity
 from apps.api.channels.voice.greeting import effective_brand
 from apps.api.config import settings
 from apps.api.db.session import AsyncSessionLocal
@@ -355,6 +356,9 @@ class _Bridge:
     first_turn_done: bool = False  # ... and finished that first turn
     live: asyncio.Queue[tuple[str, str] | None] | None = None  # lines to store as they are spoken
     live_task: asyncio.Task[None] | None = None
+    ids: tuple[UUID, UUID] | None = None  # (conversation, user) once opened
+    agent_ws: Any = None
+    advice_task: asyncio.Task[None] | None = None
 
 
 async def _load_org(org_id: UUID) -> Any:
@@ -446,6 +450,7 @@ async def _write_live_transcript(bridge: _Bridge, log: Any) -> None:
     except Exception:  # noqa: BLE001 — never drop the call over bookkeeping
         log.warning("elevenlabs_stream_conversation_open_failed", exc_info=True)
         return
+    bridge.ids = (conversation_id, user_id)
 
     lines, last_agent_line = 0, None
     while (item := await bridge.live.get()) is not None:
@@ -464,6 +469,31 @@ async def _write_live_transcript(bridge: _Bridge, log: Any) -> None:
         except Exception:  # noqa: BLE001 — the final transcript still arrives after the call
             log.warning("elevenlabs_stream_live_line_failed", exc_info=True)
     log.info("elevenlabs_stream_live_transcript", lines=lines)
+
+
+async def _advise(bridge: _Bridge, text: str, log: Any) -> None:
+    """Conversation-engine guidance for orgs on live voice mode, sent to the
+    agent as background context. It never interrupts and runs no action."""
+    from apps.api.core.conversation import voice_decision  # noqa: PLC0415
+
+    if bridge.ids is None:
+        return
+    try:
+        conversation_id, user_id = bridge.ids
+        advice = await voice_decision.advise_external_agent(bridge.org_id, user_id, conversation_id, text)
+        if advice and bridge.agent_ws is not None:
+            await bridge.agent_ws.send(json.dumps({"type": "contextual_update", "text": advice}))
+            log.info("elevenlabs_stream_guidance_sent")
+    except Exception:  # noqa: BLE001 — guidance is optional
+        log.warning("elevenlabs_stream_guidance_failed", exc_info=True)
+
+
+def _start_advice(bridge: _Bridge, text: str, log: Any) -> None:
+    if not settings.conversation_voice_live:
+        return
+    if bridge.advice_task is not None:
+        bridge.advice_task.cancel()  # the caller has moved on
+    bridge.advice_task = asyncio.create_task(_advise(bridge, text, log))
 
 
 def _live_line(msg: dict[str, Any]) -> tuple[str, str] | None:
@@ -625,6 +655,8 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
         elif (line := _live_line(msg)) is not None:
             if bridge.live is not None:
                 bridge.live.put_nowait(line)
+            if line[0] == "user":
+                _start_advice(bridge, line[1], log)
         elif kind == "interruption":
             await call_ws.send_text(json.dumps({"event": "clearAudio"}))
             bridge.playback_end = 0.0
@@ -668,11 +700,16 @@ async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
         bridge.override = await call_overrides(bridge, org, agent_config, log)
         async with _connect_agent(signed) as agent_ws:
             await agent_ws.send(json.dumps(_initiation_message(bridge)))
+            bridge.agent_ws = agent_ws
             tasks = [
                 asyncio.create_task(_caller_to_agent(call_ws, agent_ws, bridge, log)),
                 asyncio.create_task(_agent_to_caller(call_ws, agent_ws, bridge, log)),
             ]
-            done, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            limit = settings.voice_max_call_seconds or None  # 0 = no limit
+            done, pending = await asyncio.wait(tasks, timeout=limit, return_when=asyncio.FIRST_COMPLETED)
+            if not done:
+                bridge.ended_by = "error"  # hang up: the call hit the maximum length
+                log.warning("elevenlabs_stream_max_duration")
             for task in pending:
                 task.cancel()
             for task in pending:
@@ -687,6 +724,8 @@ async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
         bridge.ended_by = "error"
         log.error("elevenlabs_stream_failed", error_type=type(exc).__name__, error=str(exc)[:200])
 
+    if bridge.advice_task is not None:
+        bridge.advice_task.cancel()
     if bridge.live is not None and bridge.live_task is not None:
         bridge.live.put_nowait(None)
         await bridge.live_task
@@ -770,6 +809,15 @@ async def elevenlabs_stream(ws: WebSocket) -> None:
         caller=params["from"],
         campaign_target_id=params["campaign_target_id"],
     )
-    await run_bridge(ws, bridge, org)
+    slot = f"el#{params['call_uuid'] or id(ws)}"
+    if not capacity.admit(slot):
+        logger.warning("elevenlabs_stream_at_capacity", **capacity.snapshot())
+        await _hangup_plivo(org, params["call_uuid"])
+        await ws.close()
+        return
+    try:
+        await run_bridge(ws, bridge, org)
+    finally:
+        capacity.release(slot)
     with contextlib.suppress(Exception):
         await ws.close()

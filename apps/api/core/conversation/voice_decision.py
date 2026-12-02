@@ -633,3 +633,51 @@ async def log_silence_event(
             await db.commit()
     except Exception:  # noqa: BLE001
         logger.warning("voice_silence_log_failed", exc_info=True)
+
+
+async def advise_external_agent(
+    org_id: UUID, user_id: UUID, conversation_id: UUID, text: str
+) -> str | None:
+    """Guidance on the caller's latest turn for a voice agent that writes its own
+    replies (ElevenLabs), or ``None``. Never raises.
+
+    Unlike ``apply_voice_plan`` this runs no action: that agent calls the tools
+    itself, so running one here too could book or send twice.
+    """
+    plan = await compute_voice_plan(org_id, user_id, conversation_id, text)
+    if plan is None:
+        return None
+    decision = plan.decision
+    try:
+        if decision.action_id != "none":
+            instruction = (
+                f"The caller's latest message calls for the {decision.action_id} tool with {decision.args}. "
+                "If you have not already done this on this call, call the tool, then confirm only what it reports."
+            )
+        else:
+            instruction = build_instruction(plan, action_result=None)
+        async with AsyncSessionLocal() as db:
+            facts = {k: v for k, v in plan.understanding.facts.items() if k in MEMORY_KEYS}
+            await save_facts(db, org_id, user_id, facts, allowed_keys=MEMORY_KEYS)
+            await db.commit()
+            await _log_turn(
+                db,
+                org_id=org_id,
+                user_id=user_id,
+                conversation_id=conversation_id,
+                channel="voice",
+                mode="live",
+                text=text,
+                started=plan.started,
+                understanding=plan.understanding,
+                decision=decision,
+                state=decision.next_state,
+                knowledge_ids=[str(item.id) for item in decision.knowledge],
+                action_result=None,
+                reply=f"[voice guidance] {instruction}",
+                config=plan.config,
+            )
+        return instruction
+    except Exception:  # noqa: BLE001
+        logger.warning("voice_decision_advice_failed", exc_info=True)
+        return None

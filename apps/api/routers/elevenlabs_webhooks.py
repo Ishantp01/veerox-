@@ -32,6 +32,10 @@ from fastapi.responses import JSONResponse, Response
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.api.channels.voice import compliance, plivo_client
+from apps.api.core.org_credentials import resolve_plivo_credentials
+from apps.api.db.models.conversation import Conversation
+from apps.api.db.models.user import User
 from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
     TOOL_TOKEN_HEADER,
     split_payload,
@@ -135,6 +139,34 @@ async def _resolve_call_context(
     )
 
 
+async def _record_consent(
+    db: AsyncSession,
+    *,
+    org_id: UUID,
+    conversation_id: UUID | None,
+    granted: object = False,
+    **_: object,
+) -> dict[str, object]:
+    """The caller's answer to the recording question; starts recording on a clear yes."""
+    org = await db.get(Org, org_id)
+    conversation = await db.get(Conversation, conversation_id) if conversation_id else None
+    if org is None or conversation is None:
+        return {"status": "error", "reason": "call_not_found"}
+    user = await db.get(User, conversation.user_id)
+    policy = compliance.resolve_recording_policy(org.voice_compliance, user.phone if user else None)
+    if policy.mode != "consent":
+        return {"status": "error", "reason": "consent_not_requested_for_this_call"}
+    agreed = granted is True or str(granted).lower() == "true"
+    recording = False
+    creds = resolve_plivo_credentials(org)
+    if agreed and creds is not None and conversation.plivo_call_uuid:
+        callback = f"{settings.public_base_url.rstrip('/')}/voice/recording-callback"
+        await plivo_client.start_recording(creds, conversation.plivo_call_uuid, callback)
+        recording = True
+    await compliance.record_consent_outcome(db, conversation.id, org_id, agreed)
+    return {"status": "ok", "recording": "started" if recording else "not_recording"}
+
+
 # ---------------------------------------------------------------------------
 # Generic tool dispatcher
 # ---------------------------------------------------------------------------
@@ -162,7 +194,7 @@ async def _dispatch_tool(
     if not isinstance(payload, dict):
         return JSONResponse({"error": "invalid_json"}, status_code=400)
 
-    handler = DISPATCH_TABLE.get(tool_name)
+    handler = _record_consent if tool_name == "recording_consent" else DISPATCH_TABLE.get(tool_name)
     if handler is None:
         logger.warning("elevenlabs_tool_unknown", tool=tool_name)
         return JSONResponse({"error": "unknown_tool"}, status_code=404)
@@ -178,6 +210,18 @@ async def _dispatch_tool(
             logger.warning("elevenlabs_tool_context_rejected", tool=tool_name, reason=str(exc))
             return JSONResponse({"error": "unauthorized", "reason": str(exc)}, status_code=403)
 
+        # Opened when the call connected (stream_bridge.py); links a handoff to its transcript.
+        conversation_id = None
+        if ctx.el_conversation_id:
+            conversation_id = (
+                await db.execute(
+                    select(Conversation.id).where(
+                        Conversation.external_conversation_id == ctx.el_conversation_id,
+                        Conversation.org_id == ctx.org_id,
+                    )
+                )
+            ).scalar_one_or_none()
+
         try:
             result = await handler(
                 db,
@@ -185,7 +229,7 @@ async def _dispatch_tool(
                 user_id=ctx.user_id,
                 channel="voice",
                 campaign_target_id=ctx.campaign_target_id,
-                conversation_id=None,  # Veerox Conversation row is created post-call
+                conversation_id=conversation_id,
                 **tool_args,
             )
             await db.commit()
@@ -220,6 +264,11 @@ async def _dispatch_tool(
 # ---------------------------------------------------------------------------
 # Tool endpoints — one per tool
 # ---------------------------------------------------------------------------
+
+@router.post("/tools/recording-consent")
+async def tool_recording_consent(request: Request) -> Response:
+    return await _dispatch_tool("recording_consent", request)
+
 
 @router.post("/tools/capture-lead")
 async def tool_capture_lead(request: Request) -> Response:

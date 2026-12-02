@@ -39,7 +39,7 @@ def _by_name() -> dict[str, dict]:
 
 
 def test_every_tool_except_initiate_ai_call_is_exposed() -> None:
-    expected = {d["function"]["name"] for d in TOOL_DEFINITIONS} - {"initiate_ai_call"}
+    expected = {d["function"]["name"] for d in TOOL_DEFINITIONS} - {"initiate_ai_call"} | {"recording_consent"}
     assert set(_by_name()) == expected
 
 
