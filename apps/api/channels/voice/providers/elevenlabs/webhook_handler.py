@@ -38,6 +38,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
 from apps.api.channels.voice.providers.elevenlabs.client import verify_webhook_signature
+from apps.api.core import chat_events
 from apps.api.config import settings
 from apps.api.core.tools import _get_or_create_user_by_phone, get_or_create_lead_for_user
 from apps.api.db.models.campaign_target import CampaignTarget
@@ -145,6 +146,36 @@ def _parse_uuid(value: Any) -> UUID | None:
         return None
 
 
+async def open_campaign_conversation(
+    org_id: UUID, target_id: UUID, phone: str, external_conversation_id: str, call_uuid: str
+) -> None:
+    """Link a campaign target to its conversation the moment the call connects.
+
+    ``campaign_dialer.handle_call_ended`` redials any target with no
+    conversation, and the transcript is only saved after the call.
+    ``persist_transcription`` fills this row in later.
+    """
+    async with AsyncSessionLocal() as db:
+        target = await db.get(CampaignTarget, target_id)
+        if target is None or target.org_id != org_id:
+            return
+        user = await _get_or_create_user_by_phone(db, org_id, phone)
+        conversation = Conversation(
+            org_id=org_id,
+            user_id=user.id,
+            channel="voice",
+            started_at=datetime.now(UTC),
+            plivo_call_uuid=call_uuid or None,
+            voice_agent_provider=PROVIDER,
+            external_conversation_id=external_conversation_id,
+        )
+        db.add(conversation)
+        await db.flush()
+        target.conversation_id = conversation.id
+        target.external_call_id = external_conversation_id
+        await db.commit()
+
+
 async def persist_transcription(data: dict[str, Any]) -> UUID | None:
     """Save one post_call_transcription event. Returns the Conversation id (None if duplicate)."""
     external_conversation_id = str(data["conversation_id"])
@@ -152,14 +183,21 @@ async def persist_transcription(data: dict[str, Any]) -> UUID | None:
     metadata: dict[str, Any] = data.get("metadata") or {}
 
     async with AsyncSessionLocal() as db:
+        # Locked so two deliveries can't both fill a row opened at connect time.
         existing = (
             await db.execute(
-                select(Conversation.id).where(
-                    Conversation.external_conversation_id == external_conversation_id
-                )
+                select(Conversation)
+                .where(Conversation.external_conversation_id == external_conversation_id)
+                .with_for_update()
             )
         ).scalar_one_or_none()
-        if existing is not None:
+        if existing is not None and (
+            existing.ended_at is not None
+            or (
+                await db.execute(select(Message.id).where(Message.conversation_id == existing.id).limit(1))
+            ).scalar_one_or_none()
+            is not None
+        ):
             logger.info(
                 "elevenlabs_post_call_duplicate", external_conversation_id=external_conversation_id
             )
@@ -195,17 +233,19 @@ async def persist_transcription(data: dict[str, Any]) -> UUID | None:
         duration = float(metadata.get("call_duration_secs") or 0) or None
         analysis: dict[str, Any] = data.get("analysis") or {}
 
-        conversation = Conversation(
+        if existing is not None and existing.org_id != org_id:
+            raise _Unmappable("org_mismatch")
+        conversation = existing or Conversation(
             org_id=org_id,
-            user_id=user.id,
             channel="voice",
-            started_at=started_at,
-            ended_at=started_at + timedelta(seconds=duration) if duration else None,
-            recording_duration_secs=duration,
-            summary=(analysis.get("transcript_summary") or None),
             voice_agent_provider=PROVIDER,
             external_conversation_id=external_conversation_id,
         )
+        conversation.user_id = user.id
+        conversation.started_at = started_at
+        conversation.ended_at = started_at + timedelta(seconds=duration) if duration else None
+        conversation.recording_duration_secs = duration
+        conversation.summary = analysis.get("transcript_summary") or None
         db.add(conversation)
         await db.flush()
 
@@ -250,6 +290,7 @@ async def persist_transcription(data: dict[str, Any]) -> UUID | None:
             )
             return None
 
+    chat_events.publish(org_id, user.id)  # the chat page refetches now, not on its backup poll
     logger.info(
         "elevenlabs_post_call_persisted",
         conversation_id=str(conversation.id),

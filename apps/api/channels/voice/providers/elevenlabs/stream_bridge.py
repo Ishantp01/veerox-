@@ -70,6 +70,7 @@ from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
     TOOL_TOKEN_VARIABLE,
     tool_token,
 )
+from apps.api.channels.voice.greeting import effective_brand
 from apps.api.config import settings
 from apps.api.db.session import AsyncSessionLocal
 
@@ -352,6 +353,7 @@ class _Bridge:
     override: dict[str, Any] | None = None
     agent_spoke: bool = False  # the agent has played audio at least once
     first_turn_done: bool = False  # ... and finished that first turn
+    link_task: asyncio.Task[None] | None = None  # campaign target -> conversation
 
 
 async def _load_org(org_id: UUID) -> Any:
@@ -426,6 +428,53 @@ async def _build_instructions(bridge: _Bridge, script: Any) -> str:
     return await _system_instructions(target, bridge.org_id, bridge.caller, script=script)
 
 
+async def _link_campaign_call(bridge: _Bridge, log: Any) -> None:
+    """Mark the campaign target as answered, so a hangup doesn't redial it."""
+    from apps.api.channels.voice.providers.elevenlabs.webhook_handler import (  # noqa: PLC0415
+        open_campaign_conversation,
+    )
+
+    try:
+        await open_campaign_conversation(
+            bridge.org_id,
+            UUID(bridge.campaign_target_id),
+            bridge.caller,
+            bridge.conversation_id or "",
+            bridge.call_uuid,
+        )
+    except Exception:  # noqa: BLE001 — never drop the call over bookkeeping
+        log.warning("elevenlabs_stream_campaign_link_failed", exc_info=True)
+
+
+async def _campaign_greeting(bridge: _Bridge, org: Any) -> str | None:
+    """An opening line derived from the campaign's own script, or None when the
+    campaign has none (the org greeting then applies)."""
+    if not bridge.campaign_target_id:
+        return None
+    from apps.api.channels.voice.greeting import derive_script_greeting  # noqa: PLC0415
+    from apps.api.db.models.call_campaign import CallCampaign  # noqa: PLC0415
+    from apps.api.db.models.campaign_target import CampaignTarget  # noqa: PLC0415
+    from apps.api.db.models.script import Script  # noqa: PLC0415
+
+    try:
+        async with AsyncSessionLocal() as db:
+            target = await db.get(CampaignTarget, UUID(bridge.campaign_target_id))
+            if target is None or target.org_id != bridge.org_id:
+                return None
+            campaign = await db.get(CallCampaign, target.campaign_id)
+            if campaign is None or campaign.script_id is None:
+                return None
+            script = await db.get(Script, campaign.script_id)
+        if script is None:
+            return None
+        return await derive_script_greeting(
+            script.content, effective_brand(org), settings.voice_greeting_ai_disclosure
+        )
+    except Exception:  # noqa: BLE001 — a greeting must never fail a call
+        logger.warning("elevenlabs_stream_campaign_greeting_failed", exc_info=True)
+        return None
+
+
 async def call_overrides(bridge: _Bridge, org: Any, agent: dict[str, Any] | None, log: Any) -> dict[str, Any] | None:
     """Per-call ``conversation_config_override`` for parity with the OpenAI agent, or None."""
     if agent is None:
@@ -441,8 +490,10 @@ async def call_overrides(bridge: _Bridge, org: Any, agent: dict[str, Any] | None
             override["prompt"] = {"prompt": await _build_instructions(bridge, script)}
         except Exception:  # noqa: BLE001 — fall back to the agent's own prompt, never fail the call
             log.warning("elevenlabs_stream_instructions_failed", exc_info=True)
-    greeting = (getattr(org, "voice_greeting", None) or "").strip()
-    if greeting_ok and greeting:
+    greeting = ""
+    if greeting_ok:
+        greeting = (await _campaign_greeting(bridge, org) or getattr(org, "voice_greeting", None) or "").strip()
+    if greeting:
         override["first_message"] = greeting
     return {"agent": override} if override else None
 
@@ -547,6 +598,9 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
         elif kind == "conversation_initiation_metadata":
             meta = msg.get("conversation_initiation_metadata_event") or {}
             bridge.conversation_id = meta.get("conversation_id")
+            if bridge.campaign_target_id and bridge.conversation_id and bridge.link_task is None:
+                # A task of its own: a quick hangup cancels this pump, not the write.
+                bridge.link_task = asyncio.create_task(_link_campaign_call(bridge, log))
             formats = (meta.get("user_input_audio_format"), meta.get("agent_output_audio_format"))
             log.info("elevenlabs_stream_conversation", conversation_id=bridge.conversation_id, formats=formats)
             if formats != (AUDIO_FORMAT, AUDIO_FORMAT):
@@ -597,6 +651,8 @@ async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
         bridge.ended_by = "error"
         log.error("elevenlabs_stream_failed", error_type=type(exc).__name__, error=str(exc)[:200])
 
+    if bridge.link_task is not None:
+        await bridge.link_task
     call_seconds = time.monotonic() - bridge.started_at
     log.info(
         "elevenlabs_stream_ended",

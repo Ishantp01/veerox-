@@ -227,3 +227,35 @@ async def test_bad_signature_and_bad_shape(client: AsyncClient, org: None) -> No
     assert (await _post(client, _event(), secret="wrong")).status_code == 403
     assert (await _post(client, {"type": "post_call_transcription"})).status_code == 400
     assert (await _post(client, {"type": "post_call_transcription", "data": {}})).status_code == 400
+
+
+async def test_campaign_call_linked_at_connect_then_filled_once(
+    client: AsyncClient, org: None, db_session: AsyncSession
+) -> None:
+    campaign = CallCampaign(org_id=ORG_A, name="C", criteria="x")
+    db_session.add(campaign)
+    await db_session.flush()
+    target = CampaignTarget(campaign_id=campaign.id, org_id=ORG_A, phone="+919800000001")
+    db_session.add(target)
+    await db_session.commit()
+
+    await webhook_handler.open_campaign_conversation(
+        ORG_A, target.id, "+919800000001", "conv_123", "plivo-uuid"
+    )
+    await db_session.refresh(target)
+    linked = target.conversation_id
+    assert linked is not None  # answered, so the hangup webhook won't redial
+
+    event = _event()
+    event["data"]["conversation_initiation_client_data"]["dynamic_variables"]["campaign_target_id"] = str(
+        target.id
+    )
+    assert (await _post(client, event)).status_code == 200
+    assert (await _post(client, event)).status_code == 200
+
+    [conv] = await _conversations(db_session)
+    assert conv.id == linked
+    assert conv.plivo_call_uuid == "plivo-uuid"
+    assert conv.summary == "Customer was interested."
+    messages = (await db_session.execute(select(Message).where(Message.conversation_id == conv.id))).scalars().all()
+    assert len(messages) == 3
