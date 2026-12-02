@@ -47,6 +47,19 @@ _CONTROL_RE = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")
 # Spoken when an org chose "notice" without wording of its own.
 DEFAULT_NOTICE = "Yeh call quality aur training ke liye record ho sakti hai."
 
+RECORDING_CONSENT_TOOL: dict[str, Any] = {
+    "type": "function",
+    "name": "recording_consent",
+    "description": (
+        "Report the caller's answer to the question whether the call may be recorded. granted=true "
+        "ONLY for a clear yes; false for no or anything unclear."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {"granted": {"type": "boolean"}},
+        "required": ["granted"],
+    },
+}
 CONSENT_PROMPT = (
     "RECORDING CONSENT: this call must NOT be recorded unless the caller clearly agrees. Right after "
     "your greeting, ask once, briefly and politely, whether they are okay with the call being recorded "

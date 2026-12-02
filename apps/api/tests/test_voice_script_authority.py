@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.api.channels.voice import call_instructions
 from apps.api.channels.voice import realtime_bridge as bridge_module
 from apps.api.channels.voice import script_rules as sr
 from apps.api.config import Settings, settings
@@ -212,7 +213,7 @@ async def test_existing_script_without_markers_only_gains_the_precedence_block(
 ) -> None:
     await _seed_script(reuse_db, "MY CUSTOM SCRIPT: mention the 20% discount.")
     monkeypatch.setattr(
-        bridge_module, "current_datetime_block", lambda: "NOW"
+        call_instructions, "current_datetime_block", lambda: "NOW"
     )  # the real one ticks every minute
     monkeypatch.setattr(settings, "voice_script_authority", False)
     before = await bridge_module._system_instructions(None, ORG_ID)

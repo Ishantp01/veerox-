@@ -27,7 +27,7 @@ Tool calls and their per-org token work exactly as for ElevenLabs telephony:
 the dynamic variables are sent in ``conversation_initiation_client_data``.
 
 Parity with the OpenAI agent: each call's prompt is built by the same
-``realtime_bridge._system_instructions`` (script, date/time, WhatsApp file +
+``call_instructions.system_instructions`` (script, date/time, WhatsApp file +
 template catalogs, social links, brand/style, consent prompt, campaign
 criteria, script-authority rules) and sent as a per-call override, with the
 org's own greeting as the first message — only when the agent allows those
@@ -71,7 +71,7 @@ from apps.api.channels.voice.providers.elevenlabs.tool_registry import (
     tool_token,
 )
 from apps.api.channels.voice import capacity
-from apps.api.channels.voice.greeting import effective_brand
+from apps.api.channels.voice.greeting_text import effective_brand
 from apps.api.config import settings
 from apps.api.db.session import AsyncSessionLocal
 
@@ -424,13 +424,13 @@ async def _agent_script(org_id: UUID, external_agent_id: str) -> Any:
 
 async def _build_instructions(bridge: _Bridge, script: Any) -> str:
     """The exact instructions the OpenAI voice agent would get for this call."""
-    from apps.api.channels.voice.realtime_bridge import _system_instructions  # noqa: PLC0415
+    from apps.api.channels.voice.call_instructions import system_instructions  # noqa: PLC0415
 
     target = None
     if bridge.campaign_target_id:
         with contextlib.suppress(ValueError):
             target = UUID(bridge.campaign_target_id)
-    return await _system_instructions(target, bridge.org_id, bridge.caller, script=script)
+    return await system_instructions(target, bridge.org_id, bridge.caller, script=script)
 
 
 async def _write_live_transcript(bridge: _Bridge, log: Any) -> None:
@@ -514,7 +514,7 @@ async def _campaign_greeting(bridge: _Bridge, org: Any) -> str | None:
     campaign has none (the org greeting then applies)."""
     if not bridge.campaign_target_id:
         return None
-    from apps.api.channels.voice.greeting import derive_script_greeting  # noqa: PLC0415
+    from apps.api.channels.voice.greeting_text import derive_script_greeting  # noqa: PLC0415
     from apps.api.db.models.call_campaign import CallCampaign  # noqa: PLC0415
     from apps.api.db.models.campaign_target import CampaignTarget  # noqa: PLC0415
     from apps.api.db.models.script import Script  # noqa: PLC0415

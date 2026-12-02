@@ -30,6 +30,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.api.channels.voice.compliance import RECORDING_CONSENT_TOOL
 from apps.api.channels.voice import elevenlabs_client, instant_ack
 from apps.api.channels.voice.voice_profile import (
     LEGACY_VOICE_SETTINGS,
@@ -2248,19 +2249,6 @@ END_CALL_TOOL: dict[str, Any] = {
             "reason": {"type": "string", "enum": ["task_complete", "customer_requested", "no_response"]}
         },
         "required": ["reason"],
-    },
-}
-RECORDING_CONSENT_TOOL: dict[str, Any] = {
-    "type": "function",
-    "name": "recording_consent",
-    "description": (
-        "Report the caller's answer to the question whether the call may be recorded. granted=true "
-        "ONLY for a clear yes; false for no or anything unclear."
-    ),
-    "parameters": {
-        "type": "object",
-        "properties": {"granted": {"type": "boolean"}},
-        "required": ["granted"],
     },
 }
 # Handled by the adapter itself, never by DISPATCH_TABLE.
