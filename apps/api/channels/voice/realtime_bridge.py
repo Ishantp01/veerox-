@@ -804,8 +804,8 @@ def _session_update_event(instructions: str, *, consent_tool: bool = False) -> d
         # Text-only output — OpenAI still does speech-to-text, reasoning,
         # tool-calling, turn detection, and barge-in; it just stops
         # synthesizing audio itself. adapter.handle_openai_event pipes the
-        # resulting response.text.delta events through ElevenLabs' (or
-        # Sarvam's) streaming TTS instead (see elevenlabs_client.py).
+        # resulting response.text.delta events through ElevenLabs'
+        # streaming TTS instead (see elevenlabs_client.py).
         #
         # `output_modalities` is a top-level session field (confirmed against
         # the GA Realtime API reference — session.update schema). ["text"]
@@ -813,7 +813,7 @@ def _session_update_event(instructions: str, *, consent_tool: bool = False) -> d
         # deltas; ["audio"] (the default) emits audio. The two cannot be
         # combined. Without this the session defaults to ["audio"] and OpenAI
         # sends audio deltas that this code path never reads, so the caller
-        # hears nothing while ElevenLabs/Sarvam never receives text to speak.
+        # hears nothing while ElevenLabs never receives text to speak.
         session["output_modalities"] = ["text"]
     return {"type": "session.update", "session": session}
 

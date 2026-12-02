@@ -30,7 +30,7 @@ from fastapi import WebSocket, WebSocketDisconnect
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.channels.voice import elevenlabs_client, instant_ack, sarvam_client
+from apps.api.channels.voice import elevenlabs_client, instant_ack
 from apps.api.channels.voice.voice_profile import (
     LEGACY_VOICE_SETTINGS,
     ResolvedVoice,
@@ -2532,8 +2532,6 @@ def _ack_voice(state: CallState) -> tuple[str, str, dict[str, Any]] | None:
     """(voice_id, model_id, voice_settings) for the instant reaction clip, or None when it does not apply."""
     if not settings.voice_instant_ack or state.tts_provider != "elevenlabs":
         return None
-    if settings.voice_tts_engine == "sarvam" and sarvam_client.is_configured():
-        return instant_ack.SARVAM_PREFIX + settings.sarvam_speaker, settings.sarvam_model, {}
     if state.voice is not None:
         return state.voice.voice_id, state.voice.model_id, state.voice.voice_settings
     return platform_voice_id(), platform_model_id(), dict(LEGACY_VOICE_SETTINGS)
@@ -2695,22 +2693,13 @@ async def _open_elevenlabs_session(
     """Open this turn's socket. ``safe=True`` ignores the org's voice profile (platform voice/model
     and default settings, which are known to work) - used by TTS recovery after a failure."""
     state.latency.mark("tts_connect_started")
-    if (
-        settings.voice_tts_engine == "sarvam"
-        and sarvam_client.is_configured()
-        and (not safe or not settings.sarvam_fallback_to_elevenlabs)
-    ):
-        session_cm: Any = (
-            sarvam_client.SarvamWSTTSSession() if settings.sarvam_streaming_ws else sarvam_client.SarvamTTSSession()
-        )
-    else:  # recovery after a failure (``safe``) goes to ElevenLabs unless Sarvam-only is requested
-        phrase_flush_override = state.inbound_first_reply_tts_flush_pending and not safe
-        phrase_flush_kw = {"phrase_flush_override": True} if phrase_flush_override else {}
-        session_cm = (
-            elevenlabs_client.ElevenLabsTTSSession(profile=state.voice, **phrase_flush_kw)
-            if (state.voice is not None and not safe)
-            else elevenlabs_client.ElevenLabsTTSSession(**phrase_flush_kw)
-        )
+    phrase_flush_override = state.inbound_first_reply_tts_flush_pending and not safe
+    phrase_flush_kw = {"phrase_flush_override": True} if phrase_flush_override else {}
+    session_cm = (
+        elevenlabs_client.ElevenLabsTTSSession(profile=state.voice, **phrase_flush_kw)
+        if (state.voice is not None and not safe)
+        else elevenlabs_client.ElevenLabsTTSSession(**phrase_flush_kw)
+    )
     session = await session_cm.__aenter__()
     # Characters sent are accounted when the session closes (a retry's are shown separately).
     session.on_close = lambda chars, _retry=retry: state.usage.add_tts_chars(chars, retry=_retry)

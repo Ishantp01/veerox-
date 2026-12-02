@@ -50,7 +50,7 @@ Assumptions (change if wrong): the engine is ElevenLabs via `plivo_stream`; old 
 
 ## Phase 5 — Retire the old path (separate change, needs explicit approval)
 - Precondition: all orgs migrated, 1–2 weeks clean, no jobs depending on the old path.
-- Remove voice-only OpenAI pieces: `realtime_bridge`, Sarvam/TTS pipeline, turn-taking/interruption/`local_vad`, old flags and tests.
+- Remove voice-only OpenAI pieces: `realtime_bridge`, TTS pipeline, turn-taking/interruption/`local_vad`, old flags and tests.
 - Keep: AgentCore, OpenAI chat, WhatsApp, CRM, shared tools. Dependency audit before deleting each module.
 - Cleanup migrations in their own commit.
 

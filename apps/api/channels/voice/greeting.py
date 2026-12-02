@@ -32,7 +32,7 @@ from uuid import UUID
 
 import structlog
 
-from apps.api.channels.voice import elevenlabs_client, sarvam_client
+from apps.api.channels.voice import elevenlabs_client
 from apps.api.channels.voice.voice_profile import ResolvedVoice, platform_model_id, platform_voice_id
 from apps.api.config import settings
 
@@ -162,9 +162,6 @@ class CachedGreeting:
 Synth = Callable[..., Awaitable[list[str]]]
 
 
-def _use_sarvam() -> bool:
-    return settings.voice_tts_engine == "sarvam" and sarvam_client.is_configured()
-
 _SYNTH_TIMEOUT_SECONDS = 8.0
 
 
@@ -172,14 +169,11 @@ async def synthesize_greeting(text: str, voice: ResolvedVoice | None = None) -> 
     """One ElevenLabs streaming-TTS turn for ``text``; [] on any failure.
     ``voice`` is the org's resolved profile (None = platform voice)."""
     try:
-        if _use_sarvam():
-            session_cm = sarvam_client.SarvamTTSSession(filler=False)  # a greeting never gets a "hmm," in front
-        else:
-            session_cm = (
-                elevenlabs_client.ElevenLabsTTSSession(profile=voice)
-                if voice is not None
-                else elevenlabs_client.ElevenLabsTTSSession()
-            )
+        session_cm = (
+            elevenlabs_client.ElevenLabsTTSSession(profile=voice)
+            if voice is not None
+            else elevenlabs_client.ElevenLabsTTSSession()
+        )
         async with session_cm as session:
             await session.send_text(text)
             await session.finish()
@@ -275,12 +269,7 @@ class GreetingAudioCache:
         # profile fingerprint (voice, model, voice settings, speech
         # normalization, pronunciations) is part of it, so changing speed or a
         # respelling also invalidates the cached audio.
-        if _use_sarvam():
-            raw = (
-                f"{org_id}|sarvam:{settings.sarvam_speaker}|{settings.sarvam_model}|{settings.sarvam_pace}"
-                f"|{settings.sarvam_language_code}|{int(settings.sarvam_human_pauses)}|{text}"
-            )
-        elif voice is None:
+        if voice is None:
             raw = f"{org_id}|{platform_voice_id()}|{platform_model_id()}|{text}"
         else:
             raw = f"{org_id}|profile:{voice.audio_fingerprint()}|{text}"
@@ -300,7 +289,7 @@ class GreetingAudioCache:
     ) -> None:
         """Start filling the entry for ``text`` unless it exists or is already
         being filled. Never raises, never blocks."""
-        if not (settings.voice_greeting_audio_cache and (_use_sarvam() or elevenlabs_client.is_configured())):
+        if not (settings.voice_greeting_audio_cache and elevenlabs_client.is_configured()):
             return
         key = self.key(org_id, text, voice)
         if key in self._entries or key in self._inflight:

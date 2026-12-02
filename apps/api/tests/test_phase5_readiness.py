@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[3]
 # Every behaviour flag that is ON by default today (pre-existing, unchanged by Phases 3-5). Anything new must be off.
 DEFAULT_ON = {
     "conversation_voice_live", "conversation_voice_shadow", "log_privacy_enabled", "log_transcripts",
-    "plivo_startup_registration", "sarvam_fallback_to_elevenlabs", "voice_greeting_ai_disclosure",
+    "plivo_startup_registration", "voice_greeting_ai_disclosure",
     "voice_latency_tracking", "voice_live_turn_detection",
     "voice_reply_brevity",  # instruction-only short-reply rule; VOICE_REPLY_BREVITY=false turns it off
     "voice_greeting_first_inbound",  # greet-first inbound calls; VOICE_GREETING_FIRST_INBOUND=false (or VOICE_LISTEN_FIRST_INBOUND=true) turns it off
@@ -29,7 +29,7 @@ NEW_FLAGS = (
 
 
 def _bool_defaults() -> dict[str, bool]:
-    prefixes = ("voice_", "conversation_", "sarvam_", "log_", "plivo_", "pilot_")
+    prefixes = ("voice_", "conversation_", "log_", "plivo_", "pilot_")
     return {
         n: bool(f.default) for n, f in Settings.model_fields.items() if f.annotation is bool and n.startswith(prefixes)
     }

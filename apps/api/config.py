@@ -66,7 +66,6 @@ class Settings(BaseSettings):
     # campaign can no longer starve login and live calls on the same event loop.
     run_background_workers: bool = True
     startup_seed_required: bool = False
-    test_database_url: str = "sqlite+aiosqlite:///:memory:"
 
     # Razorpay (plan payments — independent of the manual org license)
     razorpay_key_id: str | None = None
@@ -417,30 +416,17 @@ class Settings(BaseSettings):
     # max syntheses per org per minute, and the longest phrase accepted.
     voice_preview_per_minute: int = 6
     voice_preview_max_chars: int = 300
-    # Which engine speaks when voice_tts_provider == "elevenlabs": "elevenlabs" (default) or "sarvam"
-    # (channels/voice/sarvam_client.py). A failed Sarvam turn is replayed on ElevenLabs by TTS recovery.
-    voice_tts_engine: str = "elevenlabs"
     # VOICE_TTS_PHRASE_FLUSH: ElevenLabs path only. Send whole phrases (split at sentence
     # punctuation, with flush) instead of raw token deltas, so each phrase is spoken with its full
     # context and without waiting for the provider's ~120-char buffer. Off by default: needs a
     # listening A/B before it is trusted (see channels/voice/elevenlabs_client.py).
     voice_tts_phrase_flush: bool = False
-    # True: a failed Sarvam turn is replayed on ElevenLabs. False: Sarvam only, so its failures stay visible (testing).
-    sarvam_fallback_to_elevenlabs: bool = True
-    sarvam_streaming_ws: bool = False  # SARVAM_STREAMING_WS: stream text over Sarvam's WebSocket instead of REST clauses
     # VOICE_HUMAN_TURN_TAKING: a short interruption the energy gate heard as real speech stops the agent even before
     # its text arrives, and a caller who asks it to wait ("ruko", "ek minute", "listen to me first") is not answered
     # until they speak again. VOICE_WAIT_REQUEST_TRANSCRIPT_MS: how long a short, text-less turn waits for its transcript.
     voice_human_turn_taking: bool = False
     voice_wait_request_transcript_ms: int = 1800
     voice_org_cache_seconds: int = 0  # VOICE_ORG_CACHE_SECONDS: serve the org row from memory at call start (0 = off)
-    sarvam_human_pauses: bool = False  # SARVAM_HUMAN_PAUSES: breaths/commas in text sent to Sarvam (human_pauses.py)
-    sarvam_fillers: bool = False  # SARVAM_FILLERS: occasional leading "hmm," / "acha," on a turn's first clause
-    sarvam_api_key: str | None = None
-    sarvam_model: str = "bulbul:v4-flash"
-    sarvam_speaker: str = "aparna_hi_customer"
-    sarvam_language_code: str = "hi-IN"
-    sarvam_pace: float = 1.0
     elevenlabs_api_key: str | None = None
     elevenlabs_voice_id: str = "CwhRBWXzGAHq8TQ4Fs17"
     # Low-latency model — eleven_multilingual_v2 sounds better but is too
