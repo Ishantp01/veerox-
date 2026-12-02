@@ -8,6 +8,8 @@ import structlog
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from apps.api import pilot
+from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs
 from apps.api.config import settings
 from apps.api.core.security import hash_token
 from apps.api.db.models.account_user import AccountUser
@@ -194,3 +196,28 @@ async def ensure_env_seed_data_on_startup() -> None:
         logger.exception("startup_seed_env_data_failed")
         if settings.startup_seed_required:
             raise
+
+
+async def ensure_owner_voice_agent() -> None:
+    """Give the owner org its ElevenLabs agent from ELEVENLABS_AGENTS_API_KEY.
+
+    Only while it has no agent yet, so a restart never undoes a later change
+    (such as switching back to the old engine). Skipped where Plivo startup
+    registration is off (dev) and in pilot mode. Never blocks startup.
+    """
+    if not (settings.elevenlabs_agents_enabled and settings.elevenlabs_agents_api_key):
+        return
+    if not settings.plivo_startup_registration or pilot.pilot_mode():
+        return
+    try:
+        async with AsyncSessionLocal() as db:
+            org = await db.get(Org, UUID(settings.default_org_id))
+            if org is None or org.elevenlabs_agent_id:
+                return
+            error = await enable_elevenlabs(db, org.id)
+        if error:
+            logger.warning("owner_voice_agent_setup_failed", reason=error)
+        else:
+            logger.info("owner_voice_agent_ready")
+    except Exception:  # noqa: BLE001
+        logger.exception("owner_voice_agent_setup_failed")

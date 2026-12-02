@@ -41,6 +41,7 @@ const EMPTY_CREDENTIALS = {
   openaiApiKey: "",
   elevenlabsApiKey: "",
   elevenlabsVoiceId: "",
+  voiceLanguage: "",
   voiceScript: "",
   voiceGreeting: "",
 };
@@ -137,6 +138,7 @@ export function NewOrgDialog() {
         openai_api_key: credentials.openaiApiKey.trim() || undefined,
         elevenlabs_api_key: credentials.elevenlabsApiKey.trim() || undefined,
         elevenlabs_voice_id: credentials.elevenlabsVoiceId.trim() || undefined,
+        voice_language: (credentials.voiceLanguage || undefined) as "hi" | "en" | undefined,
         voice_script: credentials.voiceScript.trim() || undefined,
         voice_greeting: credentials.voiceGreeting.trim() || undefined,
         enabled_features: enabledFeatures,
@@ -551,6 +553,21 @@ export function NewOrgDialog() {
                           }
                           placeholder="Optional"
                         />
+                      </div>
+                      <div>
+                        <Label htmlFor="voice-language">Language</Label>
+                        <select
+                          id="voice-language"
+                          className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-sm dark:border-slate-700"
+                          value={credentials.voiceLanguage}
+                          onChange={(e) =>
+                            setCredentials((c) => ({ ...c, voiceLanguage: e.target.value }))
+                          }
+                        >
+                          <option value="">Default (Hindi)</option>
+                          <option value="hi">Hindi / Hinglish</option>
+                          <option value="en">English</option>
+                        </select>
                       </div>
                       <div>
                         <Label htmlFor="voice-greeting">Greeting</Label>

@@ -34,7 +34,38 @@ logger = structlog.get_logger(__name__)
 FALLBACK_PROMPT = "You are a polite phone assistant. Help the caller briefly and clearly."
 
 
-async def enable_elevenlabs(db: AsyncSession, org_id: UUID, voice_id: str | None = None) -> str | None:
+async def set_default_voice_script(db: AsyncSession, org_id: UUID, content: str) -> None:
+    """Write the org's default voice script, creating it if there is none (no commit)."""
+    script = (
+        await db.execute(
+            select(Script)
+            .where(Script.org_id == org_id, Script.channel == "voice", Script.is_default.is_(True))
+            .order_by(Script.updated_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if script is None:
+        db.add(
+            Script(
+                org_id=org_id,
+                name="Default voice script",
+                content=content,
+                channel="voice",
+                is_default=True,
+            )
+        )
+    else:
+        script.content = content
+
+
+async def enable_elevenlabs(
+    db: AsyncSession,
+    org_id: UUID,
+    voice_id: str | None = None,
+    language: str | None = None,
+    greeting: str | None = None,
+    use_default_script: bool = False,
+) -> str | None:
     """Set up ElevenLabs for this org. Returns None on success, else why it failed.
 
     Provider failures don't raise: the organization is already saved by now.
@@ -70,6 +101,12 @@ async def enable_elevenlabs(db: AsyncSession, org_id: UUID, voice_id: str | None
             db.add(agent)
     if voice_id:
         agent.voice_id = voice_id
+    if language:
+        agent.language = language
+    if greeting:
+        agent.first_message = greeting
+    if use_default_script:
+        agent.script_id = None  # a script picked on the agent would win over the default
 
     script = await db.get(Script, agent.script_id) if agent.script_id else None
     sync = {

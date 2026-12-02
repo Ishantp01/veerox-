@@ -53,6 +53,10 @@ const EMPTY_CREDENTIALS = {
   metaVerifyToken: "",
   openaiApiKey: "",
   elevenlabsApiKey: "",
+  elevenlabsVoiceId: "",
+  voiceLanguage: "",
+  voiceGreeting: "",
+  voiceScript: "",
 };
 
 function formFromOrg(org: AdminOrg): EditOrgForm {
@@ -170,6 +174,10 @@ export function EditOrgDialog({ org }: { org: AdminOrg }) {
         meta_verify_token: credentials.metaVerifyToken.trim() || undefined,
         openai_api_key: credentials.openaiApiKey.trim() || undefined,
         elevenlabs_api_key: credentials.elevenlabsApiKey.trim() || undefined,
+        elevenlabs_voice_id: credentials.elevenlabsVoiceId.trim() || undefined,
+        voice_greeting: credentials.voiceGreeting.trim() || undefined,
+        voice_script: credentials.voiceScript.trim() || undefined,
+        voice_language: (credentials.voiceLanguage || undefined) as "hi" | "en" | undefined,
         enabled_features: enabledFeatures,
         max_team_members: maxTeamMembers.trim() ? Number(maxTeamMembers) : null,
         conversation_mode: conversationMode,
@@ -512,6 +520,50 @@ export function EditOrgDialog({ org }: { org: AdminOrg }) {
                       <p className="mt-1 text-xs text-slate-400">
                         Saving a key sets up the voice agent and moves this org&apos;s calls to it.
                       </p>
+                    </div>
+                    <div>
+                      <Label htmlFor="edit-elevenlabs-voice-id">Voice ID</Label>
+                      <Input
+                        id="edit-elevenlabs-voice-id"
+                        value={credentials.elevenlabsVoiceId}
+                        onChange={(e) => setCredentials((c) => ({ ...c, elevenlabsVoiceId: e.target.value }))}
+                        placeholder="Leave blank to keep the current one"
+                      />
+                    </div>
+                      <div>
+                        <Label htmlFor="edit-voice-language">Language</Label>
+                        <select
+                          id="edit-voice-language"
+                          className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-sm dark:border-slate-700"
+                          value={credentials.voiceLanguage}
+                          onChange={(e) =>
+                            setCredentials((c) => ({ ...c, voiceLanguage: e.target.value }))
+                          }
+                        >
+                          <option value="">Keep current</option>
+                          <option value="hi">Hindi / Hinglish</option>
+                          <option value="en">English</option>
+                        </select>
+                      </div>
+                    <div>
+                      <Label htmlFor="edit-voice-greeting">Greeting</Label>
+                      <Input
+                        id="edit-voice-greeting"
+                        value={credentials.voiceGreeting}
+                        onChange={(e) => setCredentials((c) => ({ ...c, voiceGreeting: e.target.value }))}
+                        placeholder="Leave blank to keep the current one"
+                      />
+                    </div>
+                    <div>
+                      <Label htmlFor="edit-voice-script">Voice script</Label>
+                      <textarea
+                        id="edit-voice-script"
+                        rows={5}
+                        className="w-full rounded-lg border border-slate-200 bg-transparent px-3 py-2 text-sm dark:border-slate-700"
+                        value={credentials.voiceScript}
+                        onChange={(e) => setCredentials((c) => ({ ...c, voiceScript: e.target.value }))}
+                        placeholder="Leave blank to keep the current one. Text here replaces the default script."
+                      />
                     </div>
                   </section>
 

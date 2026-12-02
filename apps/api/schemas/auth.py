@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from pydantic import BaseModel, EmailStr, Field, field_validator
@@ -125,6 +126,7 @@ class ProvisionOrgIn(BaseModel):
     # credentials and a Plivo number. Script and greeting are optional.
     elevenlabs_api_key: str | None = None
     elevenlabs_voice_id: str | None = None
+    voice_language: Literal["hi", "en"] | None = None
     voice_script: str | None = None
     voice_greeting: str | None = Field(default=None, max_length=500)
 

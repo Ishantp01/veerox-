@@ -26,7 +26,7 @@ from apps.api.channels.email import templates as email_templates
 from apps.api.channels.voice import failover as voice_failover
 from apps.api.channels.voice.org_numbers import get_default_numbers, replace_org_phone_numbers
 from apps.api.channels.voice.plivo_provisioning import fire_and_forget_register_org_plivo_numbers
-from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs
+from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs, set_default_voice_script
 from apps.api.channels.whatsapp.webhook_registration import fire_and_forget_register_org_webhook
 from apps.api.config import settings
 from apps.api.core.crypto import encrypt_secret
@@ -39,7 +39,6 @@ from apps.api.core.sessions import create_session, delete_session, invalidate_us
 from apps.api.db.models.account_user import AccountUser
 from apps.api.db.models.org import CONVERSATION_MODES, Org
 from apps.api.db.models.org_membership import OrgMembership
-from apps.api.db.models.script import Script
 from apps.api.db.session import AsyncSessionLocal
 from apps.api.deps import CurrentOrgDep, CurrentUserDep, DbDep, RedisDep, verify_platform_admin
 from apps.api.rate_limit import limiter
@@ -186,15 +185,7 @@ async def provision_org(
         )
 
     if payload.voice_script and payload.voice_script.strip():
-        db.add(
-            Script(
-                org_id=org.id,
-                name="Default voice script",
-                content=payload.voice_script.strip(),
-                channel="voice",
-                is_default=True,
-            )
-        )
+        await set_default_voice_script(db, org.id, payload.voice_script.strip())
 
     login_token = generate_login_token()
     account_user = AccountUser(
@@ -243,7 +234,10 @@ async def provision_org(
     voice_setup = voice_setup_error = None
     if payload.elevenlabs_api_key:
         voice_setup_error = await enable_elevenlabs(
-            db, org.id, voice_id=(payload.elevenlabs_voice_id or "").strip() or None
+            db,
+            org.id,
+            voice_id=(payload.elevenlabs_voice_id or "").strip() or None,
+            language=payload.voice_language,
         )
         voice_setup = "failed" if voice_setup_error else "ready"
 

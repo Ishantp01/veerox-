@@ -26,7 +26,7 @@ from sqlalchemy.orm import selectinload
 
 from apps.api.channels.voice.org_numbers import replace_org_phone_numbers
 from apps.api.channels.voice.plivo_provisioning import fire_and_forget_register_org_plivo_numbers
-from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs
+from apps.api.channels.voice.providers.elevenlabs.onboarding import enable_elevenlabs, set_default_voice_script
 from apps.api.channels.whatsapp.webhook_registration import fire_and_forget_register_org_webhook
 from apps.api.core.conversation.builder import add_audit as add_conversation_audit
 from apps.api.core.crypto import encrypt_secret
@@ -227,6 +227,10 @@ async def update_org(
         "meta_verify_token",
         "openai_api_key",
         "elevenlabs_api_key",
+        "elevenlabs_voice_id",
+        "voice_language",
+        "voice_script",
+        "voice_greeting",
     ):
         fields.pop(key, None)
 
@@ -254,6 +258,13 @@ async def update_org(
         org_row.openai_api_key_encrypted = encrypt_secret(payload.openai_api_key.strip())
     if payload.elevenlabs_api_key:
         org_row.elevenlabs_api_key_encrypted = encrypt_secret(payload.elevenlabs_api_key.strip())
+    voice_id = (payload.elevenlabs_voice_id or "").strip() or None
+    greeting = (payload.voice_greeting or "").strip() or None
+    script_text = (payload.voice_script or "").strip() or None
+    if greeting:
+        org_row.voice_greeting = greeting
+    if script_text:
+        await set_default_voice_script(db, org_row.id, script_text)
 
     if fields.get("conversation_mode") is None:
         fields.pop("conversation_mode", None)  # NOT NULL column — null means "leave as is"
@@ -337,8 +348,19 @@ async def update_org(
         fire_and_forget_register_org_webhook(org_row.id)
 
     voice_setup = voice_setup_error = None
-    if payload.elevenlabs_api_key:
-        voice_setup_error = await enable_elevenlabs(db, org_row.id)
+    # A new key sets the agent up; other voice changes re-sync an org already on ElevenLabs.
+    agent_changed = voice_id or payload.voice_language or greeting or script_text
+    if payload.elevenlabs_api_key or (
+        agent_changed and org_row.voice_agent_provider == "elevenlabs_agents"
+    ):
+        voice_setup_error = await enable_elevenlabs(
+            db,
+            org_row.id,
+            voice_id=voice_id,
+            language=payload.voice_language,
+            greeting=greeting,
+            use_default_script=bool(script_text),
+        )
         voice_setup = "failed" if voice_setup_error else "ready"
 
     result = await db.execute(

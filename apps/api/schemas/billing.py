@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from pydantic import BaseModel, EmailStr, field_validator
+from typing import Literal
+
+from pydantic import BaseModel, EmailStr, Field, field_validator
 
 from apps.api.core.phone import validate_country_code
 from apps.api.db.models.org import (
@@ -98,6 +100,11 @@ class OrgUpdateIn(BaseModel):
     openai_api_key: str | None = None
     # Present = save it and (re)run the one-step ElevenLabs voice setup.
     elevenlabs_api_key: str | None = None
+    # Blank/omitted = keep the current value.
+    elevenlabs_voice_id: str | None = None
+    voice_language: Literal["hi", "en"] | None = None
+    voice_script: str | None = None
+    voice_greeting: str | None = Field(default=None, max_length=500)
     # Omitted = leave the org's current restriction untouched; an explicit
     # list (including []) replaces it; explicit null clears any restriction
     # back to "unrestricted" — see OrgAdminOut.enabled_features.

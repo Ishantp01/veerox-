@@ -14,7 +14,7 @@ from apps.api.channels.voice.webhook import router as voice_router
 from apps.api.channels.whatsapp.webhook import router as whatsapp_router
 from apps.api import pilot
 from apps.api.config import settings
-from apps.api.db.startup_seed import ensure_env_seed_data_on_startup
+from apps.api.db.startup_seed import ensure_env_seed_data_on_startup, ensure_owner_voice_agent
 from apps.api.logging import setup_logging
 from apps.api.rate_limit import limiter
 from apps.api.routers import (
@@ -122,6 +122,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             pass
 
     greeting_warm_task = asyncio.create_task(_warm_voice_greetings())
+    owner_agent_task = asyncio.create_task(ensure_owner_voice_agent())
 
     voice_check_task = (
         asyncio.create_task(_startup_voice_check())
@@ -132,6 +133,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
         yield
     finally:
         greeting_warm_task.cancel()
+        owner_agent_task.cancel()
         if voice_check_task is not None:
             voice_check_task.cancel()
         for task in background_tasks:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 import httpx
@@ -11,6 +12,7 @@ from apps.api.channels.voice.org_numbers import replace_org_phone_numbers
 from apps.api.channels.voice.providers.elevenlabs import onboarding
 from apps.api.config import settings
 from apps.api.core.crypto import encrypt_secret
+from apps.api.db import startup_seed
 from apps.api.db.models.org import Org
 from apps.api.db.models.voice_agent import VoiceAgent
 from apps.api.schemas.org_numbers import OrgPhoneNumberIn
@@ -126,3 +128,73 @@ async def test_create_org_with_key_starts_voice_agent(client, monkeypatch: pytes
 
     assert response.status_code == 201, response.text
     assert response.json()["voice_setup"] == "ready"
+
+
+async def test_owner_agent_is_set_up_once_from_the_env_key(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[object] = []
+    org = await _org(db_session)
+
+    @asynccontextmanager
+    async def session():
+        yield db_session
+
+    async def fake_enable(db: AsyncSession, org_id: object) -> None:
+        calls.append(org_id)
+
+    monkeypatch.setattr(startup_seed, "AsyncSessionLocal", session)
+    monkeypatch.setattr(startup_seed, "enable_elevenlabs", fake_enable)
+    monkeypatch.setattr(settings, "default_org_id", str(org.id))
+    monkeypatch.setattr(settings, "elevenlabs_agents_api_key", "env-key")
+    monkeypatch.setattr(settings, "plivo_startup_registration", True)
+    monkeypatch.setattr(settings, "environment", "test")
+
+    await startup_seed.ensure_owner_voice_agent()
+    org.elevenlabs_agent_id = "agent_1"
+    await db_session.commit()
+    await startup_seed.ensure_owner_voice_agent()
+
+    assert calls == [org.id]
+
+
+async def test_edit_org_voice_fields_resync_the_agent(client, monkeypatch: pytest.MonkeyPatch) -> None:
+    from apps.api.routers import auth as auth_module
+    from apps.api.tests.test_auth_endpoints import ADMIN_HEADERS
+
+    calls: list[dict] = []
+
+    async def fake_sync(**kwargs: object) -> str:
+        calls.append(kwargs)
+        return "agent_edit"
+
+    async def fake_sms(*args: object, **kwargs: object) -> tuple[dict, str]:
+        return {}, "plivo"
+
+    monkeypatch.setattr(onboarding, "sync_agent", fake_sync)
+    monkeypatch.setattr(auth_module.voice_failover, "send_sms", fake_sms)
+    monkeypatch.setattr(auth_module, "fire_and_forget_register_org_plivo_numbers", lambda org_id: None)
+
+    created = await client.post(
+        "/auth/provision-org",
+        json={
+            "org_name": "Edit Co",
+            "email": "edit@acme.com",
+            "mobile": "+919876543210",
+            "phone_numbers": [{"provider": "plivo", "phone_number": "+919800000003"}],
+            "plivo_auth_id": "id",
+            "plivo_auth_token": "token",
+            "elevenlabs_api_key": "key",
+        },
+        headers=ADMIN_HEADERS,
+    )
+
+    response = await client.patch(
+        f"/billing/orgs/{created.json()['org_id']}",
+        json={"elevenlabs_voice_id": "v2", "voice_language": "en", "voice_greeting": "Hi", "voice_script": "New."},
+        headers=ADMIN_HEADERS,
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["voice_setup"] == "ready"
+    assert (calls[-1]["voice_id"], calls[-1]["language"], calls[-1]["first_message"]) == ("v2", "en", "Hi")

@@ -79,6 +79,7 @@ export interface ProvisionOrgInput {
   // Saving an ElevenLabs key sets up the voice agent right away.
   elevenlabs_api_key?: string;
   elevenlabs_voice_id?: string;
+  voice_language?: "hi" | "en";
   voice_script?: string;
   voice_greeting?: string;
   // Optional — restricts the org to a subset of features and/or caps its
@@ -163,6 +164,10 @@ export interface UpdateOrgInput {
   openai_api_key?: string;
   // Present = save it and (re)run the ElevenLabs voice setup.
   elevenlabs_api_key?: string;
+  elevenlabs_voice_id?: string;
+  voice_language?: "hi" | "en";
+  voice_script?: string;
+  voice_greeting?: string;
   // Omitted = leave the org's current restriction/cap untouched; an
   // explicit value (including null, to clear it) replaces it.
   enabled_features?: string[] | null;
