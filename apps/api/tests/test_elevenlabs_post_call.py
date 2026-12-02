@@ -239,9 +239,13 @@ async def test_campaign_call_linked_at_connect_then_filled_once(
     db_session.add(target)
     await db_session.commit()
 
-    await webhook_handler.open_campaign_conversation(
-        ORG_A, target.id, "+919800000001", "conv_123", "plivo-uuid"
+    conversation_id, user_id = await webhook_handler.open_call_conversation(
+        ORG_A, "+919800000001", "conv_123", "plivo-uuid", target.id
     )
+    said = await webhook_handler.save_live_line(ORG_A, conversation_id, user_id, "assistant", "Namaste ji")
+    await webhook_handler.correct_live_line(ORG_A, user_id, said, "Namaste")
+    live = (await db_session.execute(select(Message.content))).scalars().all()
+    assert live == ["Namaste"]  # visible while the call is still running
     await db_session.refresh(target)
     linked = target.conversation_id
     assert linked is not None  # answered, so the hangup webhook won't redial

@@ -353,7 +353,8 @@ class _Bridge:
     override: dict[str, Any] | None = None
     agent_spoke: bool = False  # the agent has played audio at least once
     first_turn_done: bool = False  # ... and finished that first turn
-    link_task: asyncio.Task[None] | None = None  # campaign target -> conversation
+    live: asyncio.Queue[tuple[str, str] | None] | None = None  # lines to store as they are spoken
+    live_task: asyncio.Task[None] | None = None
 
 
 async def _load_org(org_id: UUID) -> Any:
@@ -428,22 +429,54 @@ async def _build_instructions(bridge: _Bridge, script: Any) -> str:
     return await _system_instructions(target, bridge.org_id, bridge.caller, script=script)
 
 
-async def _link_campaign_call(bridge: _Bridge, log: Any) -> None:
-    """Mark the campaign target as answered, so a hangup doesn't redial it."""
-    from apps.api.channels.voice.providers.elevenlabs.webhook_handler import (  # noqa: PLC0415
-        open_campaign_conversation,
-    )
+async def _write_live_transcript(bridge: _Bridge, log: Any) -> None:
+    """Open the call's conversation, then store each line in the order spoken.
 
+    Its own task and queue, so database writes never delay audio and a quick
+    hangup (which cancels the pumps) can't cancel them.
+    """
+    from apps.api.channels.voice.providers.elevenlabs import webhook_handler  # noqa: PLC0415
+
+    assert bridge.live is not None
     try:
-        await open_campaign_conversation(
-            bridge.org_id,
-            UUID(bridge.campaign_target_id),
-            bridge.caller,
-            bridge.conversation_id or "",
-            bridge.call_uuid,
+        target = UUID(bridge.campaign_target_id) if bridge.campaign_target_id else None
+        conversation_id, user_id = await webhook_handler.open_call_conversation(
+            bridge.org_id, bridge.caller, bridge.conversation_id or "", bridge.call_uuid, target
         )
     except Exception:  # noqa: BLE001 — never drop the call over bookkeeping
-        log.warning("elevenlabs_stream_campaign_link_failed", exc_info=True)
+        log.warning("elevenlabs_stream_conversation_open_failed", exc_info=True)
+        return
+
+    lines, last_agent_line = 0, None
+    while (item := await bridge.live.get()) is not None:
+        role, text = item
+        try:
+            if role == "correction":
+                if last_agent_line is not None:
+                    await webhook_handler.correct_live_line(bridge.org_id, user_id, last_agent_line, text)
+                continue
+            message_id = await webhook_handler.save_live_line(
+                bridge.org_id, conversation_id, user_id, role, text
+            )
+            lines += 1
+            if role == "assistant":
+                last_agent_line = message_id
+        except Exception:  # noqa: BLE001 — the final transcript still arrives after the call
+            log.warning("elevenlabs_stream_live_line_failed", exc_info=True)
+    log.info("elevenlabs_stream_live_transcript", lines=lines)
+
+
+def _live_line(msg: dict[str, Any]) -> tuple[str, str] | None:
+    """(role, text) from a transcript event of the agent socket, else None."""
+    for kind, key, field, role in (
+        ("user_transcript", "user_transcription_event", "user_transcript", "user"),
+        ("agent_response", "agent_response_event", "agent_response", "assistant"),
+        ("agent_response_correction", "agent_response_correction_event", "corrected_agent_response", "correction"),
+    ):
+        if msg.get("type") == kind:
+            text = str((msg.get(key) or {}).get(field) or "").strip()
+            return (role, text) if text else None
+    return None
 
 
 async def _campaign_greeting(bridge: _Bridge, org: Any) -> str | None:
@@ -589,6 +622,9 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
                 seconds = (len(payload) * 3 // 4) / _ULAW_BYTES_PER_SECOND
                 bridge.playback_end = max(bridge.playback_end, time.monotonic()) + seconds
                 bridge.agent_spoke = True
+        elif (line := _live_line(msg)) is not None:
+            if bridge.live is not None:
+                bridge.live.put_nowait(line)
         elif kind == "interruption":
             await call_ws.send_text(json.dumps({"event": "clearAudio"}))
             bridge.playback_end = 0.0
@@ -598,9 +634,9 @@ async def _agent_to_caller(call_ws: WebSocket, agent_ws: Any, bridge: _Bridge, l
         elif kind == "conversation_initiation_metadata":
             meta = msg.get("conversation_initiation_metadata_event") or {}
             bridge.conversation_id = meta.get("conversation_id")
-            if bridge.campaign_target_id and bridge.conversation_id and bridge.link_task is None:
-                # A task of its own: a quick hangup cancels this pump, not the write.
-                bridge.link_task = asyncio.create_task(_link_campaign_call(bridge, log))
+            if bridge.conversation_id and bridge.caller and bridge.live is None:
+                bridge.live = asyncio.Queue()
+                bridge.live_task = asyncio.create_task(_write_live_transcript(bridge, log))
             formats = (meta.get("user_input_audio_format"), meta.get("agent_output_audio_format"))
             log.info("elevenlabs_stream_conversation", conversation_id=bridge.conversation_id, formats=formats)
             if formats != (AUDIO_FORMAT, AUDIO_FORMAT):
@@ -651,8 +687,9 @@ async def run_bridge(call_ws: WebSocket, bridge: _Bridge, org: Any) -> None:
         bridge.ended_by = "error"
         log.error("elevenlabs_stream_failed", error_type=type(exc).__name__, error=str(exc)[:200])
 
-    if bridge.link_task is not None:
-        await bridge.link_task
+    if bridge.live is not None and bridge.live_task is not None:
+        bridge.live.put_nowait(None)
+        await bridge.live_task
     call_seconds = time.monotonic() - bridge.started_at
     log.info(
         "elevenlabs_stream_ended",

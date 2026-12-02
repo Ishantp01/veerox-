@@ -218,6 +218,14 @@ def bridge_env(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(stream_bridge, "_hangup_plivo", hangup)
     monkeypatch.setattr(stream_bridge, "save_conversation_later", save_later)
 
+    env["live"] = []
+
+    async def write_live(bridge, log):
+        while (item := await bridge.live.get()) is not None:
+            env["live"].append(item)
+
+    monkeypatch.setattr(stream_bridge, "_write_live_transcript", write_live)
+
     env["agent_config"] = {
         "platform_settings": {
             "overrides": {
@@ -483,3 +491,19 @@ def test_gate_can_be_turned_off(monkeypatch: pytest.MonkeyPatch, bridge_env) -> 
         ws.receive_text()
         ws.send_text(json.dumps({"event": "stop"}))
     assert {"user_audio_chunk": _LOUD} in agent.sent
+
+
+def test_transcript_events_become_live_lines() -> None:
+    line = stream_bridge._live_line
+    assert line({"type": "user_transcript", "user_transcription_event": {"user_transcript": " Haan "}}) == (
+        "user",
+        "Haan",
+    )
+    assert line({"type": "agent_response", "agent_response_event": {"agent_response": "Namaste"}}) == (
+        "assistant",
+        "Namaste",
+    )
+    assert line(
+        {"type": "agent_response_correction", "agent_response_correction_event": {"corrected_agent_response": "Nam"}}
+    ) == ("correction", "Nam")
+    assert line({"type": "audio"}) is None

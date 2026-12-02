@@ -34,7 +34,7 @@ from uuid import UUID
 import structlog
 from fastapi import Request
 from fastapi.responses import Response
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.exc import IntegrityError
 
 from apps.api.channels.voice.providers.elevenlabs.client import verify_webhook_signature
@@ -146,20 +146,20 @@ def _parse_uuid(value: Any) -> UUID | None:
         return None
 
 
-async def open_campaign_conversation(
-    org_id: UUID, target_id: UUID, phone: str, external_conversation_id: str, call_uuid: str
-) -> None:
-    """Link a campaign target to its conversation the moment the call connects.
+async def open_call_conversation(
+    org_id: UUID, phone: str, external_conversation_id: str, call_uuid: str, target_id: UUID | None = None
+) -> tuple[UUID, UUID]:
+    """Create the call's conversation the moment it connects. Returns (conversation id, user id).
 
-    ``campaign_dialer.handle_call_ended`` redials any target with no
-    conversation, and the transcript is only saved after the call.
-    ``persist_transcription`` fills this row in later.
+    Live lines are written to it, and a campaign target is linked to it right
+    away: ``campaign_dialer.handle_call_ended`` redials any target with no
+    conversation. ``persist_transcription`` completes the row after the call.
     """
     async with AsyncSessionLocal() as db:
-        target = await db.get(CampaignTarget, target_id)
-        if target is None or target.org_id != org_id:
-            return
         user = await _get_or_create_user_by_phone(db, org_id, phone)
+        await get_or_create_lead_for_user(
+            db, org_id, user.id, name=user.name, phone=user.phone, channel="voice"
+        )
         conversation = Conversation(
             org_id=org_id,
             user_id=user.id,
@@ -171,9 +171,46 @@ async def open_campaign_conversation(
         )
         db.add(conversation)
         await db.flush()
-        target.conversation_id = conversation.id
-        target.external_call_id = external_conversation_id
+        if target_id is not None:
+            target = await db.get(CampaignTarget, target_id)
+            if target is not None and target.org_id == org_id:
+                target.conversation_id = conversation.id
+                target.external_call_id = external_conversation_id
+        ids = (conversation.id, user.id)
         await db.commit()
+    chat_events.publish(org_id, ids[1])
+    return ids
+
+
+async def save_live_line(org_id: UUID, conversation_id: UUID, user_id: UUID, role: str, text: str) -> UUID:
+    """One line spoken on a call still in progress, shown in chat at once."""
+    async with AsyncSessionLocal() as db:
+        message = Message(
+            org_id=org_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            role=role,
+            content=text,
+            channel="voice",
+            created_at=datetime.now(UTC),
+        )
+        db.add(message)
+        await db.flush()
+        message_id = message.id
+        await db.commit()
+    chat_events.publish(org_id, user_id)
+    return message_id
+
+
+async def correct_live_line(org_id: UUID, user_id: UUID, message_id: UUID, text: str) -> None:
+    """The caller interrupted: keep only what the agent actually got to say."""
+    async with AsyncSessionLocal() as db:
+        message = await db.get(Message, message_id)
+        if message is None:
+            return
+        message.content = text
+        await db.commit()
+    chat_events.publish(org_id, user_id)
 
 
 async def persist_transcription(data: dict[str, Any]) -> UUID | None:
@@ -191,13 +228,7 @@ async def persist_transcription(data: dict[str, Any]) -> UUID | None:
                 .with_for_update()
             )
         ).scalar_one_or_none()
-        if existing is not None and (
-            existing.ended_at is not None
-            or (
-                await db.execute(select(Message.id).where(Message.conversation_id == existing.id).limit(1))
-            ).scalar_one_or_none()
-            is not None
-        ):
+        if existing is not None and existing.ended_at is not None:
             logger.info(
                 "elevenlabs_post_call_duplicate", external_conversation_id=external_conversation_id
             )
@@ -243,19 +274,22 @@ async def persist_transcription(data: dict[str, Any]) -> UUID | None:
         )
         conversation.user_id = user.id
         conversation.started_at = started_at
-        conversation.ended_at = started_at + timedelta(seconds=duration) if duration else None
+        conversation.ended_at = started_at + timedelta(seconds=duration or 0)
         conversation.recording_duration_secs = duration
         conversation.summary = analysis.get("transcript_summary") or None
         db.add(conversation)
         await db.flush()
 
+        transcript = [
+            t for t in data.get("transcript") or [] if isinstance(t, dict) and (t.get("message") or "").strip()
+        ]
+        if existing is not None and transcript:
+            # The final transcript replaces the lines saved while the call ran.
+            await db.execute(delete(Message).where(Message.conversation_id == conversation.id))
+
         turns = 0
-        for turn in data.get("transcript") or []:
-            if not isinstance(turn, dict):
-                continue
-            text = (turn.get("message") or "").strip()
-            if not text:
-                continue  # tool-call-only turns carry no speech
+        for turn in transcript:  # tool-call-only turns carry no speech
+            text = turn["message"].strip()
             offset = turn.get("time_in_call_secs")
             db.add(
                 Message(
